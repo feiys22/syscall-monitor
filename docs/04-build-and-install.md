@@ -1,0 +1,318 @@
+# 内核编译与安装流程
+
+> 亲手编译一遍 Linux 内核是很有意义的体验。整个过程可能需要 60~90 分钟（取决于 CPU 性能）。
+
+---
+
+## 一、准备工作
+
+### 1.1 确认内核版本
+
+内核源码的版本必须和目标运行内核版本一致。本项目基于 **Linux 6.12.22**。
+
+```bash
+# 查看当前运行的内核版本
+uname -r
+# 输出类似：6.12.22fys 或 6.12.22-generic
+
+# 如果不一致，需要下载对应版本的源码
+```
+
+### 1.2 安装编译依赖
+
+```bash
+sudo apt update
+sudo apt install -y \
+    build-essential \
+    libncurses-dev \
+    libssl-dev \
+    libelf-dev \
+    bc \
+    flex \
+    bison \
+    dwarves \
+    pahole \
+    zstd
+```
+
+**各依赖的作用**：
+
+| 依赖 | 作用 |
+|------|------|
+| `build-essential` | GCC 编译器、make 等基础编译工具 |
+| `libncurses-dev` | 提供 `make menuconfig` 图形化配置界面的库 |
+| `libssl-dev` | 内核 TLS/SSL 相关模块需要 |
+| `libelf-dev` | ELF 文件操作库，BPF/eBPF 需要 |
+| `bc` | 内核配置脚本的计算器 |
+| `flex` / `bison` | 词法/语法分析器，内核某些模块需要 |
+| `dwarves` / `pahole` | DWARF 调试信息工具 |
+| `zstd` | 内核镜像压缩工具 |
+
+### 1.3 下载内核源码
+
+```bash
+cd /usr/src/
+sudo wget https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.12.22.tar.xz
+sudo tar xf linux-6.12.22.tar.xz
+cd linux-6.12.22/
+```
+
+如果没有 `wget`，可以用 `curl`：
+
+```bash
+sudo curl -O https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.12.22.tar.xz
+```
+
+### 1.4 清理（如果是第二次编译）
+
+如果是第二次编译同一个内核版本，先清理上一次构建的产物：
+
+```bash
+sudo make clean       # 清除目标文件（保留 .config）
+sudo make mrproper    # 完全清除（包括 .config）
+```
+
+---
+
+## 二、应用内核修改
+
+### 2.1 复制头文件
+
+```bash
+sudo cp syscall-monitor/kernel_modifications/syscall_stats.h \
+      /usr/src/linux-6.12.22/include/linux/
+```
+
+**原理**：`include/linux/` 是内核头文件的搜索路径。放进去之后，`#include <linux/syscall_stats.h>` 就能找到它。
+
+### 2.2 修改 syscall_64.tbl
+
+```bash
+# 先查看原文件的末尾，确认格式
+tail -5 /usr/src/linux-6.12.22/arch/x86/entry/syscalls/syscall_64.tbl
+```
+
+在文件**末尾**追加一行（注意用 Tab，不是空格）：
+
+```
+548     common  get_syscall_stats      sys_get_syscall_stats
+```
+
+可以用 `echo` 追加：
+
+```bash
+echo -e "548\tcommon\tget_syscall_stats\tsys_get_syscall_stats" | \
+    sudo tee -a /usr/src/linux-6.12.22/arch/x86/entry/syscalls/syscall_64.tbl
+```
+
+### 2.3 修改 common.c
+
+用 `grep` 找到需要修改的位置：
+
+```bash
+grep -n "likely.*NR_syscalls" /usr/src/linux-6.12.22/arch/x86/entry/common.c
+```
+
+输出类似：`440:    if (likely(nr < NR_syscalls)) {`
+
+先添加 `#include`：
+
+```bash
+# 在 arch/x86/entry/common.c 开头的 #include 区域找到合适位置添加
+# 具体行号需要根据文件内容确定
+```
+
+修改 `do_syscall_64()` 函数体，在 `if (likely(nr < NR_syscalls))` 之前插入计数代码：
+
+```c
+if (nr >= 0 && nr < MAX_SYSCALL_COUNT)
+    atomic_inc(&syscall_counts[nr]);
+```
+
+### 2.4 修改 sys.c
+
+同样方法找到位置并添加 `#include`，然后在文件末尾添加计数器和系统调用实现。
+
+**⚠️ 重要**：建议用 `nano` 或 `vim` 手动编辑，不要用脚本追加——需要确保代码插入到正确位置（函数体外）。
+
+```bash
+sudo nano /usr/src/linux-6.12.22/kernel/sys.c
+```
+
+在文件最后（`#endif` 之前）添加完整代码块。
+
+---
+
+## 三、配置内核
+
+### 3.1 什么是 .config？
+
+编译内核前，需要先告诉内核构建系统"要编译哪些模块"。这个配置信息存在 `.config` 文件里。
+
+### 3.2 快速方法：复制现有配置
+
+从当前运行内核的配置开始，做最小化修改：
+
+```bash
+sudo cp /boot/config-$(uname -r) .config
+```
+
+然后让构建系统根据新的内核版本更新配置（自动处理新增/删除的选项）：
+
+```bash
+sudo make olddefconfig
+```
+
+### 3.3 手动微调（可选）
+
+如果想手动调整某些选项：
+
+```bash
+sudo make menuconfig
+```
+
+这会打开一个 NCurses 图形界面，可以浏览和修改内核配置项。一般不需要改，保持默认就好。
+
+---
+
+## 四、编译内核
+
+### 4.1 开始编译
+
+```bash
+sudo make -j$(nproc)
+```
+
+`-j$(nproc)` 表示使用所有 CPU 核心并行编译，能大大加速。`nproc` 命令输出 CPU 核心数。
+
+**编译时间**：第一次编译约 30~60 分钟，取决于 CPU 性能。后续增量编译会快很多。
+
+### 4.2 编译过程中的输出
+
+编译过程中你会看到类似这样的输出：
+
+```
+  CC      arch/x86/entry/common.o        ← 正在编译 common.c
+  CC      kernel/sys.o                   ← 正在编译 sys.c
+  LD      vmlinux                       ← 链接生成 vmlinux（内核镜像）
+  BTF     vmlinux.o                     ← 生成 BTF 调试信息
+  GZIP    arch/x86/boot/bzImage         ← 压缩内核镜像
+```
+
+### 4.3 编译出错怎么办
+
+常见错误：
+
+| 错误信息 | 原因 | 解决 |
+|---------|------|------|
+| `fatal error: linux/syscall_stats.h: No such file` | 头文件没放对位置 | 重新复制到 `include/linux/` |
+| `implicit declaration of function atomic_inc` | 头文件没有 include | 检查 `#include` 是否在 common.c 开头 |
+| `unknown type name atomic_t` | 同上 | 同上 |
+| `make: *** No rule to make target` | 不在正确的目录 | `cd /usr/src/linux-6.12.22/` |
+
+**如何排查**：
+1. 看报错信息，找第一行 "error:" 开头的行
+2. 记下文件名和行号
+3. 去对应文件检查该位置是否正确修改
+
+---
+
+## 五、安装内核
+
+### 5.1 安装模块
+
+```bash
+sudo make modules_install
+```
+
+这会把编译好的内核模块（`.ko` 文件）安装到 `/lib/modules/6.12.22feiyesheng/` 目录下。
+
+### 5.2 安装内核镜像
+
+```bash
+sudo make install
+```
+
+这会把压缩后的内核镜像 `bzImage` 复制到 `/boot/` 目录，并更新 GRUB 引导加载器。
+
+### 5.3 更新 GRUB（如果 make install 没有自动更新）
+
+```bash
+sudo update-grub
+```
+
+### 5.4 确认内核已安装
+
+```bash
+ls /boot/vmlinuz-*        # 应该看到新内核镜像
+ls /lib/modules/          # 应该看到新内核的模块目录
+```
+
+---
+
+## 六、重启并验证
+
+### 6.1 重启
+
+```bash
+sudo reboot
+```
+
+在 GRUB 启动界面，选择新内核（通常在第一位，或进入"高级选项"子菜单）。
+
+### 6.2 验证内核版本
+
+重启后，打开终端：
+
+```bash
+uname -r
+# 应该输出：6.12.22feiyesheng（带我们的自定义后缀）
+```
+
+### 6.3 验证系统调用注册
+
+```bash
+# 查看新系统调用是否注册
+cat /proc/kallsyms | grep get_syscall_stats
+# 应该看到 sys_get_syscall_stats 的地址
+
+# 或者
+sudo cat /proc/kallsyms | grep "get_syscall_stats"
+```
+
+### 6.4 验证计数数组存在
+
+```bash
+sudo cat /proc/kallsyms | grep syscall_counts
+# 应该看到 syscall_counts 的地址
+```
+
+---
+
+## 七、常见问题
+
+### Q1：编译中途崩溃（OOM）
+
+内核编译非常耗内存。如果内存不足（尤其是在虚拟机里），可以：
+
+1. 减少并行编译的核心数：`-j4` 而不是 `-j$(nproc)`
+2. 关闭一些不需要的内核功能
+
+### Q2：重启后新内核不在 GRUB 列表里
+
+```bash
+sudo update-grub
+```
+
+或者手动把内核镜像加到 GRUB。
+
+### Q3：编译报错 "modules_install" 失败
+
+通常是权限问题，或者磁盘空间不足。检查 `/lib/modules/` 所在磁盘是否有足够空间。
+
+---
+
+## 八、继续阅读
+
+- [内核模块开发详解 →](05-kernel-module.md)
+- [用户空间测试程序 →](06-userspace-program.md)

@@ -1,0 +1,27 @@
+# Linux 内核模块编译产物
+*.ko
+*.o
+*.mod
+*.mod.c
+*.mod.o
+modules.order
+Module.symvers
+.tmp_versions/
+
+# 用户程序编译产物
+test_stats
+a.out
+
+# macOS
+.DS_Store
+
+# 编辑器临时文件
+*.swp
+*.swo
+*~
+*.tmp
+*.bak
+
+# Windows
+Thumbs.db
+Desktop.ini

@@ -1,0 +1,86 @@
+/**
+ * arch/x86/entry/common.c（需要修改的部分）
+ * ==========================================
+ *
+ * 【文件作用】
+ *   这是 x86_64 架构系统调用入口文件。do_syscall_64() 是
+ *   所有 64 位系统调用到达内核后的第一站，类似于"总调度室"。
+ *   每次用户程序执行 syscall 指令，都会先到这里。
+ *
+ * 【文件位置】
+ *   内核源码树：linux-6.12.22/arch/x86/entry/common.c
+ *
+ * 【工作流程】
+ *   entry_SYSCALL_64()（汇编）
+ *     → do_syscall_64()（这里是修改点）  ← 拦截计数在这里发生
+ *       → 从 rax 取调用号
+ *       → nr < NR_syscalls ? sys_call_table[nr]() : sys_ni_syscall()
+ *       → 返回值写入 rax
+ *     → sysret 返回用户态
+ *
+ * 【需要做的两处修改】
+ * ==========================================================
+ * 修改 1：在文件开头的 #include 区域添加头文件引用
+ * ==========================================================
+ * 找到 common.c 开头所有的 #include 行，在最后添加：
+ */
+#include <linux/syscall_stats.h>
+
+/*
+ * 有了这一行，文件里就可以使用 MAX_SYSCALL_COUNT 宏
+ * 和 syscall_counts 数组了。
+ *
+ * ==========================================================
+ * 修改 2：在 do_syscall_64() 函数里插入计数逻辑
+ * ==========================================================
+ * 找到 do_syscall_64() 函数，大致长这样：
+ *
+ *   __visible noinstr void do_syscall_64(struct pt_regs *regs, int nr)
+ *   {
+ *       ...
+ *       if (likely(unr < NR_syscalls)) {
+ *           ops = *sys_call_table(regs, unr);
+ *           ...
+ *       }
+ *       ...
+ *   }
+ *
+ * 在 "if (likely(unr < NR_syscalls))" 之前插入：
+ */
+
+if (nr >= 0 && nr < MAX_SYSCALL_COUNT)
+    atomic_inc(&syscall_counts[nr]);
+
+/*
+ * 【插入位置的选择理由】
+ *
+ *   必须在 nr 已经规范化处理之后——do_syscall_64 开头
+ *   的 nr 参数可能经过了一些预处理
+ *
+ *   必须在实际系统调用分发之前——计数器应该反映"被调用"，
+ *   而不仅仅是"成功返回"。如果放到了分发之后，那些返回
+ *   错误的调用（比如不存在的调用号）就不会被计数了
+ *
+ *   必须在 instrumentation_begin 之前——Linux 内核有
+ *   自己的 instrumentation 框架，如果插到它后面，
+ *   可能被框架覆盖导致计数不准确
+ *
+ * 【原子操作的必要性】
+ *   atomic_inc(&syscall_counts[nr]) 是"原子递增"。
+ *   即使两个 CPU 同时进入这个函数（多核并行），
+ *   LOCK INC 指令保证计数操作不会被中断，
+ *   不会发生两个 CPU 同时读到一个值、算出一个结果、
+ *   覆盖对方的情况。
+ *
+ * 【编译和验证】
+ *   修改后重新编译内核：
+ *     make -j8
+ *     sudo make modules_install
+ *     sudo make install
+ *     sudo update-grub
+ *     sudo reboot
+ *
+ *   重启后检查：
+ *     cat /proc/kallsyms | grep syscall_counts
+ *   应该能看到 syscall_counts 的地址被打印出来
+ */

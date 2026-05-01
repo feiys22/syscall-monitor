@@ -1,0 +1,103 @@
+/**
+ * kernel/sys.c（需要修改的部分）
+ * ==============================
+ *
+ * 【文件作用】
+ *   kernel/sys.c 是 Linux 内核最通用的系统调用实现文件，
+ *   包含了许多基础的 syscall 实现（如 getpid、exit、nice 等）。
+ *   我们在这里添加新系统调用 get_syscall_stats 的实现代码。
+ *
+ * 【文件位置】
+ *   内核源码树：linux-6.12.22/kernel/sys.c
+ *
+ * 【需要做的两处修改】
+ * ==========================================================
+ * 修改 1：在文件开头添加 #include 引用
+ * ==========================================================
+ * 找到 sys.c 开头所有的 #include，在最后添加一行：
+ */
+#include <linux/syscall_stats.h>
+
+/*
+ * ==========================================================
+ * 修改 2：在文件末尾（最后一行代码之后）添加计数器和实现
+ * ==========================================================
+ */
+
+/*
+ * syscall_counts — 系统调用计数器数组
+ *
+ * 用 ATOMIC_INIT(0) 初始化为全 0。这个数组定义在 BSS 段，
+ * 内核启动时自动清零，不需要手动初始化。
+ *
+ * 注意：这是一个定义（分配空间），不是声明（extern）。
+ * common.c 里的 extern 声明指向这里。
+ */
+atomic_t syscall_counts[MAX_SYSCALL_COUNT] = ATOMIC_INIT(0);
+
+/*
+ * get_syscall_stats — 系统调用实现的函数体
+ *
+ * 用户程序调用：syscall(548, counts_array, max_count)
+ * 相当于在内核里调用：sys_get_syscall_stats(counts_array, max_count)
+ *
+ * SYSCALL_DEFINE2 是 Linux 内核提供的一个宏展开后：
+ *   asmlinkage long sys_get_syscall_stats(int __user *counts, int max_nr)
+ *
+ *   asmlinkage：告诉编译器从栈（而不是寄存器）取参数，
+ *                这是 syscall 的标准调用约定
+ *   long：系统调用的返回值类型，负数表示错误码
+ *   int __user *：用户空间指针。__user 是内核注释惯例，
+ *                  提醒开发者这是来自用户空间的数据，
+ *                  需要用 put_user / copy_to_user 安全访问
+ *
+ * @counts：用户传进来的整数数组指针，内核要把计数结果写进去
+ * @max_nr：用户传进来的数组长度，防止越界
+ */
+SYSCALL_DEFINE2(get_syscall_stats, int __user *, counts, int, max_nr)
+{
+    int i, nr;
+
+    /*
+     * 边界处理：用户可能传进来一个很大的数，
+     * 我们只访问我们拥有的 512 个格子。
+     */
+    nr = (max_nr < MAX_SYSCALL_COUNT) ? max_nr : MAX_SYSCALL_COUNT;
+
+    /*
+     * 遍历 [0, nr) 范围内的每个计数器，
+     * 把值从内核空间拷贝到用户空间。
+     *
+     * atomic_read() 是原子读取，比普通数组访问多一条
+     * LOCK MOV 指令，但在这个场景下必须用它——
+     * 因为与此同时 do_syscall_64() 里的 atomic_inc()
+     * 可能正在修改同一个数组的另一个元素。
+     * （同一个数组的不同元素可以并行，但同一元素不能）
+     *
+     * put_user() 是安全写入宏：
+     *   内部会检查 counts[i] 是不是一个合法的用户空间地址
+     *   如果不是（内核 bug 或者恶意程序），返回 -EFAULT
+     *   不会把数据写到任意的内核地址去
+     */
+    for (i = 0; i < nr; i++) {
+        int val = atomic_read(&syscall_counts[i]);
+        if (put_user(val, &counts[i]))
+            return -EFAULT;  /* 拷贝失败，返回错误 */
+    }
+
+    return nr;  /* 成功，返回实际写入了多少个计数 */
+}
+
+/*
+ * EXPORT_SYMBOL — 让内核模块可以访问 syscall_counts
+ *
+ * 这个宏的作用是：把 syscall_counts 注册到内核符号表里，
+ * 允许后续加载的内核模块通过 extern 声明找到这个变量。
+ *
+ * 没有这行，模块加载时会报错：
+ *   "Unknown symbol syscall_counts (err -2)"
+ *
+ * _GPL 后缀表示这个导出遵循 GPL 许可证。
+ * 使用 MODULE_LICENSE("GPL") 的模块才能访问。
+ */
+EXPORT_SYMBOL(syscall_counts);
