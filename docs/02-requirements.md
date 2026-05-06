@@ -73,7 +73,7 @@ sudo rmmod fys_module              # 卸载模块
 **预期效果**：
 ```
 Syscall Monitor fys_module
-Kernel 6.12.22feiyesheng
+Kernel 6.12.22fys
 Top 10 calls/sec:
 
  1. getpid [39] 52/s
