@@ -45,11 +45,12 @@
  *       ...
  *   }
  *
- * 在 "if (likely(unr < NR_syscalls))" 之前插入：
+ * Linux 6.12.22 的 do_syscall_64() 是 noinstr 函数。应在
+ * instrumentation_begin() 之后、实际分发之前插入：
  */
 
 if (nr >= 0 && nr < MAX_SYSCALL_COUNT)
-    atomic_inc(&syscall_counts[nr]);
+    atomic64_inc(&syscall_counts[nr]);
 
 /*
  * 【插入位置的选择理由】
@@ -61,12 +62,12 @@ if (nr >= 0 && nr < MAX_SYSCALL_COUNT)
  *   而不仅仅是"成功返回"。如果放到了分发之后，那些返回
  *   错误的调用（比如不存在的调用号）就不会被计数了
  *
- *   必须在 instrumentation_begin 之前——Linux 内核有
- *   自己的 instrumentation 框架，如果插到它后面，
- *   可能被框架覆盖导致计数不准确
+ *   必须在 instrumentation_begin 之后——do_syscall_64() 标记为
+ *   noinstr，普通 atomic64 API 只能放在显式允许 instrumentation
+ *   的区间内。
  *
  * 【原子操作的必要性】
- *   atomic_inc(&syscall_counts[nr]) 是"原子递增"。
+ *   atomic64_inc(&syscall_counts[nr]) 是 64 位原子递增。
  *   即使两个 CPU 同时进入这个函数（多核并行），
  *   LOCK INC 指令保证计数操作不会被中断，
  *   不会发生两个 CPU 同时读到一个值、算出一个结果、

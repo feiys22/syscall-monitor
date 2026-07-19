@@ -1,0 +1,91 @@
+diff --git a/include/linux/syscall_stats.h b/include/linux/syscall_stats.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/syscall_stats.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_SYSCALL_STATS_H
++#define _LINUX_SYSCALL_STATS_H
++
++#include <linux/atomic.h>
++
++#define MAX_SYSCALL_COUNT 1024
++
++extern atomic64_t syscall_counts[MAX_SYSCALL_COUNT];
++
++#endif /* _LINUX_SYSCALL_STATS_H */
+diff --git a/arch/x86/entry/common.c b/arch/x86/entry/common.c
+--- a/arch/x86/entry/common.c
++++ b/arch/x86/entry/common.c
+@@ -19,6 +19,7 @@
+ #include <linux/uaccess.h>
+ #include <linux/init.h>
++#include <linux/syscall_stats.h>
+ 
+ #ifdef CONFIG_XEN_PV
+ #include <xen/xen-ops.h>
+ #include <xen/events.h>
+@@ -80,6 +81,9 @@ __visible noinstr bool do_syscall_64(struct pt_regs *regs, int nr)
+ 
+ 	instrumentation_begin();
+ 
++	if (nr >= 0 && nr < MAX_SYSCALL_COUNT)
++		atomic64_inc(&syscall_counts[nr]);
++
+ 	if (!do_syscall_x64(regs, nr) && !do_syscall_x32(regs, nr) && nr != -1) {
+ 		/* Invalid system call, but still a system call. */
+ 		regs->ax = __x64_sys_ni_syscall(regs);
+diff --git a/arch/x86/entry/syscalls/syscall_64.tbl b/arch/x86/entry/syscalls/syscall_64.tbl
+--- a/arch/x86/entry/syscalls/syscall_64.tbl
++++ b/arch/x86/entry/syscalls/syscall_64.tbl
+@@ -429,3 +429,4 @@
+ 547	x32	pwritev2		compat_sys_pwritev64v2
+ # This is the end of the legacy x32 range.  Numbers 548 and above are
+ # not special and are not to be used for x32-specific syscalls.
++548	common	get_syscall_stats	sys_get_syscall_stats
+diff --git a/kernel/sys.c b/kernel/sys.c
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -72,6 +72,8 @@
+ #include <generated/utsrelease.h>
+ 
+ #include <linux/uaccess.h>
++#include <linux/slab.h>
++#include <linux/syscall_stats.h>
+ #include <asm/io.h>
+ #include <asm/unistd.h>
+ 
+@@ -2996,3 +2998,33 @@ COMPAT_SYSCALL_DEFINE1(sysinfo, struct compat_sysinfo __user *, info)
+ 	return 0;
+ }
+ #endif /* CONFIG_COMPAT */
++
++atomic64_t syscall_counts[MAX_SYSCALL_COUNT];
++EXPORT_SYMBOL_GPL(syscall_counts);
++
++SYSCALL_DEFINE2(get_syscall_stats, u64 __user *, counts, int, max_nr)
++{
++	u64 *snapshot;
++	int i, nr;
++
++	if (!counts)
++		return -EFAULT;
++	if (max_nr <= 0)
++		return -EINVAL;
++
++	nr = min(max_nr, MAX_SYSCALL_COUNT);
++	snapshot = kmalloc_array(nr, sizeof(*snapshot), GFP_KERNEL);
++	if (!snapshot)
++		return -ENOMEM;
++
++	for (i = 0; i < nr; i++)
++		snapshot[i] = (u64)atomic64_read(&syscall_counts[i]);
++
++	if (copy_to_user(counts, snapshot, nr * sizeof(*snapshot))) {
++		kfree(snapshot);
++		return -EFAULT;
++	}
++
++	kfree(snapshot);
++	return nr;
++}

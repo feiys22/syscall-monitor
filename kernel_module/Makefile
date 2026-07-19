@@ -26,6 +26,7 @@
 # KERNELRELEASE 由内核构建系统自动导出，表示当前运行内核的版本。
 # /lib/modules/$(KERNELRELEASE)/build 通常是一个指向内核源码的符号链接。
 KERNELRELEASE := $(shell uname -r)
+KDIR ?= /lib/modules/$(KERNELRELEASE)/build
 
 # 模块名称（编译产物为 fys_module.ko）
 obj-m := fys_module.o
@@ -33,12 +34,12 @@ obj-m := fys_module.o
 # 默认目标：调用内核构建系统
 all:
 	@echo "Building fys_module.ko for kernel $(KERNELRELEASE)..."
-	@echo "Build command: make -C /lib/modules/$(KERNELRELEASE)/build M=$$PWD modules"
-	make -C /lib/modules/$(KERNELRELEASE)/build M=$(PWD) modules
+	@echo "Build command: make -C $(KDIR) M=$(CURDIR) modules"
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
 
 # 清除编译产物
 clean:
-	make -C /lib/modules/$(KERNELRELEASE)/build M=$(PWD) clean
+	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 
 # 加载模块（需要 sudo）
 load:
@@ -52,3 +53,5 @@ unload:
 # 查看内核日志（查看模块加载信息）
 dmesg-tail:
 	sudo dmesg | tail -10
+
+.PHONY: all clean load unload dmesg-tail

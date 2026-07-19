@@ -25,14 +25,14 @@
  *   包含会定义 _LINUX_SYSCALL_STATS_H，第二次进来时
  *   #ifndef 条件不满足，直接跳到 #endif 外面。
  *
- * 【atomic_t 的意义】
- *   atomic_t 是 Linux 内核提供的一种原子类型。在多核 CPU 上，
+ * 【atomic64_t 的意义】
+ *   atomic64_t 是 Linux 内核提供的一种 64 位原子类型。在多核 CPU 上，
  *   多个处理器可能同时执行系统调用。如果用普通的 int，
  *   "计数 +1" 需要三条指令：读寄存器 → 加1 → 写回。
  *   两个 CPU 同时读到 N，各自算 N+1，写回的都是 N+1，
  *   正确答案应该是 N+2，但实际只增加了1次——这就是 "竞争条件"。
- *   atomic_inc() 使用 CPU 的 LOCK INC 指令，保证这三条
- *   指令不被中断，数据一定正确。
+ *   atomic64_inc() 保证递增不会丢失，同时避免 32 位计数器在高频
+ *   系统调用场景中过早回绕。
  */
 
 #ifndef _LINUX_SYSCALL_STATS_H
@@ -44,15 +44,11 @@
 /**
  * MAX_SYSCALL_COUNT — 计数器数组的长度
  *
- * x86_64 架构的 Linux 目前实际用到的系统调用号最大约 460+，
- * 留 512 个格子的余量足够了。
- *
- * 选择 2 的幂（512）而不是 461 的好处是：
- *   1. 可以用位运算（如果将来需要优化）
- *   2. 索引直接对应调用号，O(1) 访问
- *   3. 边界检查更简单：nr < MAX_SYSCALL_COUNT 即可
+ * Linux 6.12.22 的原生 x86_64 调用使用低编号区间；本项目新增的
+ * get_syscall_stats 使用 548 号，因此数组必须至少覆盖索引 548。
+ * 取 1024 可以完整覆盖 syscall_64.tbl 允许的本地编号区间 0~1023。
  */
-#define MAX_SYSCALL_COUNT 512
+#define MAX_SYSCALL_COUNT 1024
 
 /**
  * syscall_counts — 系统调用计数器数组
@@ -61,11 +57,11 @@
  * 先别给我分配空间，链接的时候再去外面找"。
  *
  * 具体定义在 kernel/sys.c：
- *   atomic_t syscall_counts[MAX_SYSCALL_COUNT];
+ *   atomic64_t syscall_counts[MAX_SYSCALL_COUNT];
  *
- * common.c 里用 atomic_inc() 每次 syscall 触发时 +1，
- * fys_module 里用 atomic_read() 读取计数值。
+ * common.c 里用 atomic64_inc() 每次 syscall 触发时 +1，
+ * fys_module 里用 atomic64_read() 读取计数值。
  */
-extern atomic_t syscall_counts[MAX_SYSCALL_COUNT];
+extern atomic64_t syscall_counts[MAX_SYSCALL_COUNT];
 
 #endif /* _LINUX_SYSCALL_STATS_H */

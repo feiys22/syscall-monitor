@@ -1,5 +1,13 @@
 # Linux 系统调用监控项目
 
+[![CI](https://github.com/feiys22/syscall-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/feiys22/syscall-monitor/actions/workflows/ci.yml)
+
+一个面向教学实验的 Linux x86_64 系统调用监控项目：修改 Linux 6.12.22
+内核，在系统调用入口维护 64 位计数器，通过自定义系统调用导出快照，
+再由内核模块通过 `/proc/syscall_activity` 展示调用速率 Top 10。
+
+> 本项目需要编译并启动自定义内核，不是可直接用于生产环境的监控工具。
+
 ## 目录导航
 
 | 文件 | 内容 |
@@ -29,9 +37,11 @@ syscall-monitor/
 │   └── 07-faq.md
 │
 ├── kernel_modifications/         ← 内核源码修改（放入内核源码树后重新编译）
+│   ├── linux-6.12.22-syscall-stats.patch ← 可直接应用的完整补丁
 │   ├── syscall_stats.h          ← 新建头文件
-│   ├── common.c.patch           ← 拦截计数
-│   └── sys.c.patch             ← 计数器实现 + 新系统调用
+│   ├── common.c.patch           ← 教学用修改片段
+│   ├── sys.c.patch              ← 教学用修改片段
+│   └── syscall_64.tbl.patch     ← 教学用修改片段
 │
 ├── userspace_program/           ← 用户空间程序
 │   └── test_stats.c
@@ -70,17 +80,20 @@ docs/07-faq.md                  ← 遇到问题查这里
 ### 第二步：编译自定义内核
 
 ```bash
-# 1. 获取内核源码
-cd /usr/src/
-sudo wget https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.12.22.tar.xz
-sudo tar xf linux-6.12.22.tar.xz
+# 1. 在普通用户目录获取内核源码
+mkdir -p ~/src && cd ~/src
+wget https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.12.22.tar.xz
+tar xf linux-6.12.22.tar.xz
 cd linux-6.12.22/
 
-# 2. 应用内核修改（详见 docs/04-build-and-install.md）
-# 复制 kernel_modifications/ 下的文件到对应位置
+# 2. 先检查、再应用完整补丁
+git apply --check /path/to/syscall-monitor/kernel_modifications/linux-6.12.22-syscall-stats.patch
+git apply /path/to/syscall-monitor/kernel_modifications/linux-6.12.22-syscall-stats.patch
 
-# 3. 编译内核（约 20~40 分钟）
-sudo make -j$(nproc)   # 使用所有 CPU 核心加速
+# 3. 编译内核；编译阶段不要使用 sudo
+# 虚拟机内请根据内存调整并行度，例如 8 GB 内存可先从 -j4 开始
+make olddefconfig
+make -j4
 
 # 4. 安装新内核
 sudo make modules_install
@@ -92,8 +105,9 @@ sudo reboot
 ### 第三步：编译用户程序
 
 ```bash
-gcc -o test_stats userspace_program/test_stats.c
-sudo ./test_stats
+gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wpedantic -Werror \
+    -o test_stats userspace_program/test_stats.c
+./test_stats
 ```
 
 ### 第四步：编译并加载内核模块
@@ -103,8 +117,7 @@ cd kernel_module/
 make
 sudo insmod fys_module.ko
 cat /proc/syscall_activity
-sudo rmmod fys_module 
-/*fys为作者笔名，可任意更改*/
+sudo rmmod fys_module
 ```
 
 ---
@@ -140,15 +153,25 @@ sudo rmmod fys_module
 
 ## 版本说明
 
-- **内核版本**：6.12.22feiyesheng（自定义添加了 `EXPORT_SYMBOL`）
+- **目标内核版本**：Linux 6.12.22 x86_64
 - **自定义系统调用号**：548
 - **系统调用名称**：`get_syscall_stats`
+- **计数器范围**：0~1023，使用 `atomic64_t`
 - **内核模块名称**：`fys_module`
 - **内核模块 /proc 入口**：`/proc/syscall_activity`
 
 ---
 
-在实际项目过程中，我在最后又用虚拟机＋openclaw复现了这一过程，在这个教程的提示下，发现其效率惊人的迅速，整个过程我输入的提示词不超过100字，动手时间大约只有10分钟（基本是安装配置openclaw），也欢迎大家尝试使用agent复现。
+## v1.1 修正
+
+- 将计数范围从 512 扩展到 1024，消除访问 `nm[548]` 的越界问题；
+- 将内核计数器升级为 `atomic64_t`，降低高频调用下的回绕风险；
+- `/proc` 读取改用 `simple_read_from_buffer()`，正确处理读取长度与偏移；
+- 在读取速率数组时使用快照与自旋锁，避免定时器和读取路径并发访问；
+- 移除硬编码内核版本，运行时读取当前内核 release；
+- 补充系统调用参数校验，并使用户程序与 64 位 ABI 保持一致。
+
+项目经历了手动实现、跨版本排错和 Agent 辅助复现三轮实验。AI 工具用于检索、生成候选修改和复现流程；最终的接口定义、插入位置、边界处理与验证仍需结合官方内核源码逐项检查。详见 `docs/` 中的设计和问题记录。
 
 ## 许可证
 

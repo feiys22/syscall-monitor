@@ -17,7 +17,7 @@ make: *** No rule to make target 'modules'.  Stop.
 
 **解决**：
 ```bash
-cd /usr/src/linux-6.12.22/    # 进入正确的目录
+cd ~/src/linux-6.12.22/    # 进入正确的目录
 ls -la Makefile               # 确认 Makefile 存在
 ```
 
@@ -29,11 +29,11 @@ ls -la Makefile               # 确认 Makefile 存在
 
 **解决**：
 ```bash
-ls /usr/src/linux-6.12.22/include/linux/syscall_stats.h
+ls ~/src/linux-6.12.22/include/linux/syscall_stats.h
 # 如果不存在，说明没复制成功
 
 sudo cp syscall-monitor/kernel_modifications/syscall_stats.h \
-      /usr/src/linux-6.12.22/include/linux/
+      ~/src/linux-6.12.22/include/linux/
 ```
 
 ---
@@ -51,7 +51,7 @@ g++: out of memory allocating [...]
 **解决**：
 ```bash
 # 减少并行度，使用 4 核心
-sudo make -j4
+make -j4
 ```
 
 ---
@@ -123,7 +123,7 @@ sudo update-grub
 insmod: ERROR: could not insert module fys_module.ko: Unknown symbol in module
 ```
 
-**原因**：运行的内核不是添加了 `EXPORT_SYMBOL(syscall_counts)` 后重新编译的版本。
+**原因**：运行的内核不是添加了 `EXPORT_SYMBOL_GPL(syscall_counts)` 后重新编译的版本，或模块不是 GPL 模块。
 
 **解决**：
 1. 确认自定义内核已编译安装并重启
@@ -177,7 +177,7 @@ uname -r  # 应该是 6.12.22feiyesheng
 sudo cat /proc/kallsyms | grep syscall_counts
 
 # 3. 用 test_stats 直接调用 #548 系统调用，看计数是否有值
-sudo ./test_stats
+./test_stats
 ```
 
 ---
@@ -293,5 +293,5 @@ Kernel hacking → Tracepoints
 
 1. **搜索引擎**：用错误信息的关键片段搜索
 2. **Stack Overflow**：搜索类似问题
-3. **Linux 内核文档**：`/usr/src/linux-6.12.22/Documentation/`
+3. **Linux 内核文档**：`~/src/linux-6.12.22/Documentation/`
 4. **内核源码注释**：在内核源码目录里搜索相关函数

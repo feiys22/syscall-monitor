@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Compile userspace test
+        run: |
+          gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wpedantic -Werror \
+            -o /tmp/test_stats userspace_program/test_stats.c
+
+      - name: Verify Linux 6.12.22 patch
+        env:
+          LINUX_TAG: v6.12.22
+        run: |
+          check_dir="$(mktemp -d)"
+          mkdir -p "$check_dir/arch/x86/entry/syscalls" "$check_dir/kernel" "$check_dir/include/linux"
+          curl --fail --location --silent --show-error \
+            --output "$check_dir/arch/x86/entry/common.c" \
+            "https://raw.githubusercontent.com/gregkh/linux/$LINUX_TAG/arch/x86/entry/common.c"
+          curl --fail --location --silent --show-error \
+            --output "$check_dir/arch/x86/entry/syscalls/syscall_64.tbl" \
+            "https://raw.githubusercontent.com/gregkh/linux/$LINUX_TAG/arch/x86/entry/syscalls/syscall_64.tbl"
+          curl --fail --location --silent --show-error \
+            --output "$check_dir/kernel/sys.c" \
+            "https://raw.githubusercontent.com/gregkh/linux/$LINUX_TAG/kernel/sys.c"
+          cd "$check_dir"
+          git apply --check "$GITHUB_WORKSPACE/kernel_modifications/linux-6.12.22-syscall-stats.patch"

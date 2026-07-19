@@ -24,7 +24,7 @@
  *   Refresh: 3s
  *
  * 【内核版本】
- *   6.12.22feiyesheng（自定义内核，添加了 EXPORT_SYMBOL）
+ *   需要使用本项目补丁编译的自定义内核。
  */
 
 /* ─── 头文件 ─── */
@@ -32,10 +32,14 @@
 #include <linux/module.h>        /* MODULE_* 系列宏（License、Author 等） */
 #include <linux/kernel.h>        /* printk / pr_info / pr_err */
 #include <linux/proc_fs.h>       /* proc_create / proc_remove */
-#include <linux/uaccess.h>       /* copy_to_user */
+#include <linux/fs.h>            /* simple_read_from_buffer */
 #include <linux/timer.h>         /* timer_setup / mod_timer */
 #include <linux/slab.h>          /* kmalloc / kfree */
-#include <linux/string.h>        /* memset / memmove / strcmp */
+#include <linux/string.h>        /* memset / memcpy / memmove */
+#include <linux/spinlock.h>      /* spin_lock_irqsave */
+#include <linux/utsname.h>       /* utsname */
+#include <linux/math64.h>        /* div_u64 */
+#include <linux/syscall_stats.h> /* syscall_counts / MAX_SYSCALL_COUNT */
 
 /* ─── GPL 许可证 ─── */
 /*
@@ -47,25 +51,12 @@
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Fei Yesheng");
 MODULE_DESCRIPTION("Syscall Monitor - Top 10 syscall activity per second");
-MODULE_VERSION("1.0");
+MODULE_VERSION("1.1");
 
 /* ─── 宏定义 ─── */
 #define PROCN  "syscall_activity"  /* /proc 文件的名称 */
-#define MAXSC  512                 /* 系统调用号最大范围，与内核保持一致 */
 #define REFS   3                   /* 采样间隔（秒） */
 #define TN     10                  /* Top N 排行榜显示前几名 */
-
-/* ─── 外部内核符号 ─── */
-/*
- * syscall_counts 定义在 kernel/sys.c 中，已经用 EXPORT_SYMBOL_GPL 导出。
- * extern 声明告诉编译器这个变量来自别的文件，
- * 链接时由内核模块加载器完成地址绑定。
- *
- * ⚠️ 前提条件：运行的内核必须是在添加了 EXPORT_SYMBOL(syscall_counts)
- *    之后重新编译的版本，否则加载模块时报：
- *    "Unknown symbol syscall_counts (err -2)"
- */
-extern atomic_t syscall_counts[MAXSC];
 
 /* ─── proc 接口 ─── */
 static struct proc_dir_entry *pe;   /* /proc/syscall_activity 条目指针 */
@@ -87,16 +78,17 @@ static struct timer_list tmr;
  *
  * 流程：tcb() 被定时器触发时，
  *   1. pv = cv（保存上一轮）
- *   2. cv = atomic_read(&syscall_counts[i])（读取新值）
+ *   2. cv = atomic64_read(&syscall_counts[i])（读取新值）
  *   3. rt[i] = (cv[i] - pv[i]) / REFS（计算每秒速率）
  */
-static unsigned long pv[MAXSC];
-static unsigned long cv[MAXSC];
-static unsigned long rt[MAXSC];
+static u64 pv[MAX_SYSCALL_COUNT];
+static u64 cv[MAX_SYSCALL_COUNT];
+static u64 rt[MAX_SYSCALL_COUNT];
+static DEFINE_SPINLOCK(rt_lock);
 
 /* ─── 系统调用名称表 ─── */
 /* 只定义常见的，余下的显示为 "syscall[N]" */
-static const char *nm[MAXSC];
+static const char *nm[MAX_SYSCALL_COUNT];
 
 static void fnm(void)
 {
@@ -108,7 +100,7 @@ static void fnm(void)
     nm[57]="fork"; nm[59]="execve"; nm[60]="exit";
     nm[61]="wait4"; nm[186]="gettid"; nm[202]="futex";
     nm[231]="exit_group"; nm[257]="openat";
-    nm[548]="my_syscall";
+    nm[548]="get_syscall_stats";
 }
 
 /**
@@ -120,13 +112,20 @@ static void fnm(void)
 static void tcb(struct timer_list *t)
 {
     int i;
+    unsigned long flags;
+
+    (void)t;
     memcpy(pv, cv, sizeof(pv));
-    for (i = 0; i < MAXSC; i++)
-        cv[i] = atomic_read(&syscall_counts[i]);
-    for (i = 0; i < MAXSC; i++) {
-        long d = cv[i] - pv[i];
-        rt[i] = (d > 0) ? (d / REFS) : 0;
+    for (i = 0; i < MAX_SYSCALL_COUNT; i++)
+        cv[i] = (u64)atomic64_read(&syscall_counts[i]);
+
+    spin_lock_irqsave(&rt_lock, flags);
+    for (i = 0; i < MAX_SYSCALL_COUNT; i++) {
+        u64 delta = cv[i] - pv[i];
+
+        rt[i] = div_u64(delta, REFS);
     }
+    spin_unlock_irqrestore(&rt_lock, flags);
     mod_timer(&tmr, jiffies + REFS * HZ);
 }
 
@@ -135,57 +134,69 @@ static void tcb(struct timer_list *t)
  *
  * 用户执行 `cat /proc/syscall_activity` 时被调用。
  *
- * 策略：用 kmalloc 在堆上分配 4096 字节缓冲区，
- * 格式化输出后用 copy_to_user 安全拷贝到用户空间。
+ * 策略：用 kmalloc 在堆上分配 PAGE_SIZE 输出缓冲区和速率快照，
+ * 格式化后用 simple_read_from_buffer 拷贝到用户空间。
  * 不直接用栈上数组，避免内核栈溢出（16KB 限制）。
  */
 static ssize_t rd(struct file *fp, char __user *b, size_t ln, loff_t *off)
 {
     char *tmp;
+    u64 *snapshot;
     int i, j, ti[TN] = {0};
-    unsigned long tv[TN] = {0};
-    int ps = 0;
+    u64 tv[TN] = {0};
+    size_t ps = 0;
+    ssize_t ret;
+    unsigned long flags;
 
-    if (*off > 0)
-        return 0;  /* 只读一次，第二次读返回 EOF */
+    (void)fp;
 
-    tmp = kmalloc(4096, GFP_KERNEL);
+    tmp = kmalloc(PAGE_SIZE, GFP_KERNEL);
     if (!tmp)
         return -ENOMEM;
-    memset(tmp, 0, 4096);
 
-    /* Top-N 插入排序：O(MAXSC * TN) = 5120 次比较，很快 */
-    for (i = 0; i < MAXSC; i++) {
+    snapshot = kmalloc_array(MAX_SYSCALL_COUNT, sizeof(*snapshot), GFP_KERNEL);
+    if (!snapshot) {
+        kfree(tmp);
+        return -ENOMEM;
+    }
+
+    spin_lock_irqsave(&rt_lock, flags);
+    memcpy(snapshot, rt, sizeof(rt));
+    spin_unlock_irqrestore(&rt_lock, flags);
+
+    /* Top-N 插入排序：O(MAX_SYSCALL_COUNT * TN)。 */
+    for (i = 0; i < MAX_SYSCALL_COUNT; i++) {
         for (j = 0; j < TN; j++) {
-            if (rt[i] > tv[j]) {
-                memmove(&tv[j+1], &tv[j], (TN-1-j)*sizeof(unsigned long));
+            if (snapshot[i] > tv[j]) {
+                memmove(&tv[j+1], &tv[j], (TN-1-j)*sizeof(u64));
                 memmove(&ti[j+1], &ti[j], (TN-1-j)*sizeof(int));
-                tv[j] = rt[i]; ti[j] = i; break;
+                tv[j] = snapshot[i]; ti[j] = i; break;
             }
         }
     }
 
-    ps += snprintf(tmp+ps, 4096-ps, "Syscall Monitor fys_module\n");
-    ps += snprintf(tmp+ps, 4096-ps, "Kernel 6.12.22feiyesheng\n");
-    ps += snprintf(tmp+ps, 4096-ps, "Top %d calls/sec:\n\n", TN);
+    ps += scnprintf(tmp+ps, PAGE_SIZE-ps, "Syscall Monitor fys_module\n");
+    ps += scnprintf(tmp+ps, PAGE_SIZE-ps, "Kernel %s\n", utsname()->release);
+    ps += scnprintf(tmp+ps, PAGE_SIZE-ps, "Top %d calls/sec:\n\n", TN);
 
     for (i = 0; i < TN; i++) {
         if (tv[i] == 0) break;
         if (nm[ti[i]])
-            ps += snprintf(tmp+ps, 4096-ps,
-                           " %2d. %s [%d] %lu/s\n",
-                           i+1, nm[ti[i]], ti[i], tv[i]);
+            ps += scnprintf(tmp+ps, PAGE_SIZE-ps,
+                           " %2d. %s [%d] %llu/s\n",
+                           i+1, nm[ti[i]], ti[i],
+                           (unsigned long long)tv[i]);
         else
-            ps += snprintf(tmp+ps, 4096-ps,
-                           " %2d. syscall[%d] %lu/s\n",
-                           i+1, ti[i], tv[i]);
+            ps += scnprintf(tmp+ps, PAGE_SIZE-ps,
+                           " %2d. syscall[%d] %llu/s\n",
+                           i+1, ti[i], (unsigned long long)tv[i]);
     }
-    ps += snprintf(tmp+ps, 4096-ps, "\nRefresh: %ds\n", REFS);
+    ps += scnprintf(tmp+ps, PAGE_SIZE-ps, "\nRefresh: %ds\n", REFS);
 
-    if (copy_to_user(b, tmp, ps)) { kfree(tmp); return -EFAULT; }
+    ret = simple_read_from_buffer(b, ln, off, tmp, ps);
+    kfree(snapshot);
     kfree(tmp);
-    *off = ps;
-    return ps;
+    return ret;
 }
 
 static const struct proc_ops po = {
@@ -203,8 +214,8 @@ static int __init ifn(void)
     int i;
     pr_info("[fys_module] loading\n");
     fnm();
-    for (i = 0; i < MAXSC; i++)
-        cv[i] = pv[i] = atomic_read(&syscall_counts[i]);
+    for (i = 0; i < MAX_SYSCALL_COUNT; i++)
+        cv[i] = pv[i] = (u64)atomic64_read(&syscall_counts[i]);
 
     pe = proc_create(PROCN, 0444, NULL, &po);
     if (!pe) return -ENOMEM;

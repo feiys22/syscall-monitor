@@ -42,11 +42,11 @@ syscall_stats.h 的内容：
 
 kernel/sys.c 的效果：
   #include <linux/syscall_stats.h>   ← 把头文件内容复制进来
-  atomic_t syscall_counts[MAX];      ← 编译器知道这个类型是什么
+  atomic64_t syscall_counts[MAX];    ← 编译器知道这个类型是什么
 
 arch/x86/entry/common.c 的效果：
   #include <linux/syscall_stats.h>   ← 把头文件内容复制进来
-  atomic_inc(&syscall_counts[nr]);  ← 编译器知道这个变量存在
+  atomic64_inc(&syscall_counts[nr]); ← 编译器知道这个变量存在
 ```
 
 **头文件本质上是一个"公共声明文件"**：把类型、变量声明、宏定义等放在一个公共文件里，让多个 `.c` 文件都能"看到"并使用它们。
@@ -62,24 +62,23 @@ arch/x86/entry/common.c 的效果：
 /*
  * MAX_SYSCALL_COUNT：系统调用号的最大范围
  *
- * 为什么是 512？
- * Linux 定义 NR_syscalls = 512，意味着系统调用号 0~511 是合法范围。
- * 超过 511 的调用号，内核会直接返回 -ENOSYS（未实现）。
- * 我们定义 512 个计数器，正好覆盖所有可能的调用号。
+ * 为什么是 1024？
+ * 本项目新增的系统调用号是 548，数组必须覆盖这个索引。
+ * 1024 同时覆盖 syscall_64.tbl 允许的本地编号区间 0~1023。
  */
-#define MAX_SYSCALL_COUNT 512
+#define MAX_SYSCALL_COUNT 1024
 
 /*
  * syscall_counts：系统调用计数器数组
  *
- * atomic_t 是 Linux 内核提供的原子整数类型。
- * 使用 atomic_inc(&syscall_counts[nr]) 可以原子地+1，
+ * atomic64_t 是 Linux 内核提供的 64 位原子整数类型。
+ * 使用 atomic64_inc(&syscall_counts[nr]) 可以原子地+1，
  * 保证多核 CPU 并行时计数不会出错。
  *
  * extern 关键字声明这是一个"外部"变量——定义在其他文件里。
  * 这里只是声明，不是定义（不分配空间）。
  */
-extern atomic_t syscall_counts[MAX_SYSCALL_COUNT];
+extern atomic64_t syscall_counts[MAX_SYSCALL_COUNT];
 
 #endif /* _LINUX_SYSCALL_STATS_H */
 ```
@@ -117,13 +116,11 @@ extern atomic_t syscall_counts[MAX_SYSCALL_COUNT];
 
 ### 3.4 为什么格式是 Tab 而不是空格？
 
-这个文件被内核构建系统解析时，用 **Tab 字符** 作为分隔符。如果用了空格，内核引导时会解析错误，导致所有系统调用注册混乱。复制时要确保是 Tab。
+内核源码表格通常使用 Tab 对齐；按原文件风格使用 Tab 可以避免人工检查时出现列错位。
 
 ### 3.5 为什么选 548？
 
-Linux 的系统调用号分布在 0~1023 之间，其中 0~511 是标准系统调用，512~1023 是本地系统调用。
-
-查看现有的 `syscall_64.tbl`，看看 548 附近是否有空位——选一个完全空闲的编号即可。
+Linux 6.12.22 的调用表说明 512~547 是历史 x32 专用区间，548 及以上可用于非 x32 调用，因此本项目选择 548。切换内核版本时必须重新检查该版本的 `syscall_64.tbl`。
 
 ---
 
@@ -145,38 +142,38 @@ Linux 的系统调用号分布在 0~1023 之间，其中 0~511 是标准系统�
 
 ### 4.3 修改点二：在 do_syscall_64() 中插入计数
 
-找到 `do_syscall_64()` 函数，在它的函数体里，找到这行：
+找到 `do_syscall_64()` 函数，在它的函数体里找到：
 
 ```c
-if (likely(unr < NR_syscalls)) {
+instrumentation_begin();
 ```
 
-在这行**之前**插入：
+在这行**之后**、`do_syscall_x64()` 分发之前插入：
 
 ```c
 /* 计数系统调用（nr 是从 rax 寄存器取出的调用号）*/
 if (nr >= 0 && nr < MAX_SYSCALL_COUNT)
-    atomic_inc(&syscall_counts[nr]);
+    atomic64_inc(&syscall_counts[nr]);
 ```
 
 ### 4.4 为什么必须在这两个位置之间？
 
 ```
-do_syscall_64() 的执行顺序：
+do_syscall_64() 的关键顺序：
 
-  1. nr = regs->ax;          ← 从寄存器取出调用号（此时 nr 是原始的）
-  2. [这里可以插计数]          ← ✅ 我们把计数放这里
-  3. if (likely(unr < NR_syscalls))  ← 检查调用号是否合法
-  4. ops = *sys_call_table[unr]();    ← 分发到具体处理函数
-  5. regs->ax = ops;          ← 把返回值写回 rax
+  1. nr = syscall_enter_from_user_mode(regs, nr)
+  2. instrumentation_begin()
+  3. [这里计数]                         ← ✅ 普通 atomic64 API 可用
+  4. do_syscall_x64()/do_syscall_x32()  ← 分发
+  5. instrumentation_end()
 
-  ⚠️ 如果放在第 4 步之后：那些调用号不存在的系统调用就计不到了
-  ⚠️ 如果放在第 1 步之前：nr 还没取出来，值不对
+  ⚠️ do_syscall_64() 标记为 noinstr，普通 atomic64 API 不应放到
+     instrumentation_begin() 之前。
 ```
 
-### 4.5 为什么用 atomic_inc()？
+### 4.5 为什么用 atomic64_inc()？
 
-`atomic_inc()` 是"原子递增"操作。翻译成 CPU 指令就是 `LOCK INC`。
+`atomic64_inc()` 提供 64 位原子递增，既避免多核丢计数，也比 32 位计数器更晚回绕。
 
 在多核 CPU 上，如果两个 CPU 同时执行这段代码：
 
@@ -228,6 +225,7 @@ if (likely(unr < NR_syscalls))
 
 ```c
 #include <linux/syscall_stats.h>
+#include <linux/slab.h>
 ```
 
 ### 5.3 修改点二：文件末尾添加计数器和实现
@@ -235,59 +233,34 @@ if (likely(unr < NR_syscalls))
 在文件**最后一行代码之后**添加：
 
 ```c
-/*
- * syscall_counts — 系统调用计数器数组
- *
- * ATOMIC_INIT(0)：初始化为全 0。
- * 这个数组分配在 BSS 段，内核启动时自动清零，不需要手动初始化。
- */
-atomic_t syscall_counts[MAX_SYSCALL_COUNT] = ATOMIC_INIT(0);
+atomic64_t syscall_counts[MAX_SYSCALL_COUNT];
 
-/*
- * SYSCALL_DEFINE2 — 定义一个两个参数的系统调用
- *
- * 展开后相当于：
- *   asmlinkage long sys_get_syscall_stats(int __user *counts, int max_nr)
- *
- * 逐个参数解释：
- *   asmlinkage：告诉 GCC 从栈（而非寄存器）取参数。
- *                这是 Linux 系统调用的标准调用约定，所有 sys_* 函数都要加。
- *   long：返回值类型，负数表示错误码，正数表示成功。
- *   int __user * counts：用户空间的指针。
- *                __user 是内核注释习惯，提醒开发者这是用户空间数据，
- *                访问时必须用 put_user / copy_to_user 等安全函数。
- *   int max_nr：第二个参数，用户传入的数组长度。
- */
-SYSCALL_DEFINE2(get_syscall_stats, int __user *, counts, int, max_nr)
+SYSCALL_DEFINE2(get_syscall_stats, u64 __user *, counts, int, max_nr)
 {
     int i, nr;
+    u64 *snapshot;
 
-    /*
-     * 边界处理：用户可能传入非常大的 max_nr，
-     * 我们只处理 [0, MAX_SYSCALL_COUNT) 范围。
-     */
+    if (!counts)
+        return -EFAULT;
+    if (max_nr <= 0)
+        return -EINVAL;
+
     nr = (max_nr < MAX_SYSCALL_COUNT) ? max_nr : MAX_SYSCALL_COUNT;
 
-    /*
-     * 遍历所有计数器，把值从内核空间拷贝到用户空间。
-     *
-     * atomic_read() 原子读取，比普通数组访问多一条 LOCK MOV 指令。
-     * 在多核环境下，这是必须的——虽然不同元素的读取可以并行，
-     * 但我们用原子变量保持一致性。
-     *
-     * put_user(val, &counts[i])：
-     *   检查 counts[i] 是否是合法的用户空间地址
-     *   如果是，把 val 写进去
-     *   如果不是（内核 bug 或恶意程序），返回 -EFAULT
-     *   这防止了把数据写到错误地址（安全关键！）
-     */
-    for (i = 0; i < nr; i++) {
-        int val = atomic_read(&syscall_counts[i]);
-        if (put_user(val, &counts[i]))
-            return -EFAULT;
+    snapshot = kmalloc_array(nr, sizeof(*snapshot), GFP_KERNEL);
+    if (!snapshot)
+        return -ENOMEM;
+
+    for (i = 0; i < nr; i++)
+        snapshot[i] = (u64)atomic64_read(&syscall_counts[i]);
+
+    if (copy_to_user(counts, snapshot, nr * sizeof(*snapshot))) {
+        kfree(snapshot);
+        return -EFAULT;
     }
 
-    return nr;  /* 返回实际写入的计数个数 */
+    kfree(snapshot);
+    return nr;
 }
 
 /*
@@ -309,10 +282,10 @@ SYSCALL_DEFINE2(get_syscall_stats, int __user *, counts, int, max_nr)
  *            如果模块用 MIT 或 BSD 许可证，加载时会报错：
  *            "Unknown symbol syscall_counts (err -2)"
  */
-EXPORT_SYMBOL(syscall_counts);
+EXPORT_SYMBOL_GPL(syscall_counts);
 ```
 
-### 5.4 为什么要用 put_user 而不是直接赋值？
+### 5.4 为什么要用 copy_to_user 而不是直接赋值？
 
 用户程序提供的 `counts` 指针来自用户空间。**用户可能故意或无意地传入一个非法地址**。
 
@@ -321,12 +294,12 @@ EXPORT_SYMBOL(syscall_counts);
 counts[i] = val;  // ❌ 如果 counts 指向非法地址，内核崩溃
 ```
 
-用 put_user：
+用 `copy_to_user()`：
 ```c
-put_user(val, &counts[i]);  // ✓ 先检查地址合法性，不合法返回 -EFAULT
+copy_to_user(counts, snapshot, bytes);  // ✓ 检查地址，不合法返回 -EFAULT
 ```
 
-内核代码中，**所有访问用户空间指针的地方都必须用 put_user / copy_to_user**，这是内核编程的安全规范。
+内核代码不能直接解引用用户指针；本项目先形成内核快照，再一次性复制，避免逐项复制失败后留下半更新结果。
 
 ---
 
@@ -344,13 +317,12 @@ put_user(val, &counts[i]);  // ✓ 先检查地址合法性，不合法返回 -E
 
 修改后的 do_syscall_64()：
 ───────────────────────────────────────────────────
-  nr = regs->ax;
-  if (nr >= 0 && nr < MAX_SYSCALL_COUNT)       ← 【新增】
-      atomic_inc(&syscall_counts[nr]);          ← 【新增】
-  if (likely(unr < NR_syscalls)) {
-      ops = *sys_call_table(regs, unr);
-      ...
-  }
+  nr = syscall_enter_from_user_mode(regs, nr);
+  instrumentation_begin();
+  if (nr >= 0 && nr < MAX_SYSCALL_COUNT)        ← 【新增】
+      atomic64_inc(&syscall_counts[nr]);         ← 【新增】
+  do_syscall_x64(regs, nr);                      ← 分发
+  instrumentation_end();
 ───────────────────────────────────────────────────
 ```
 
@@ -361,12 +333,12 @@ put_user(val, &counts[i]);  // ✓ 先检查地址合法性，不合法返回 -E
 ### 7.1 检查头文件语法
 
 ```bash
-cd /usr/src/linux-6.12.22/
+cd ~/src/linux-6.12.22/
 grep -n "syscall_stats.h" include/linux/syscall_stats.h
 # 应该看到头文件内容
 
 grep -n "MAX_SYSCALL_COUNT" include/linux/syscall_stats.h
-# 应该看到 512
+# 应该看到 1024
 ```
 
 ### 7.2 检查 common.c 引用
@@ -375,7 +347,7 @@ grep -n "MAX_SYSCALL_COUNT" include/linux/syscall_stats.h
 grep -n "syscall_stats.h" arch/x86/entry/common.c
 # 应该看到新增的 #include 行
 
-grep -n "atomic_inc.*syscall_counts" arch/x86/entry/common.c
+grep -n "atomic64_inc.*syscall_counts" arch/x86/entry/common.c
 # 应该看到新增的计数代码
 ```
 
@@ -383,7 +355,7 @@ grep -n "atomic_inc.*syscall_counts" arch/x86/entry/common.c
 
 ```bash
 grep -n "syscall_counts" kernel/sys.c
-# 应该看到：数组定义 + get_syscall_stats 实现 + EXPORT_SYMBOL
+# 应该看到：数组定义 + get_syscall_stats 实现 + EXPORT_SYMBOL_GPL
 
 grep -n "get_syscall_stats" kernel/sys.c
 # 应该看到 SYSCALL_DEFINE2 和 sys_get_syscall_stats

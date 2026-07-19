@@ -182,7 +182,7 @@ module_exit(efn);
 
 ### 4.1 计数在 kernel/sys.c，为什么用户程序能访问？
 
-我们在 `kernel/sys.c` 里定义了 `atomic_t syscall_counts[MAX_SYSCALL_COUNT]`。但用户程序不能直接访问内核的内存——即使你知道 `syscall_counts` 的地址，内核也不允许你读。
+我们在 `kernel/sys.c` 里定义了 `atomic64_t syscall_counts[MAX_SYSCALL_COUNT]`。但用户程序不能直接访问内核的内存——即使你知道 `syscall_counts` 的地址，内核也不允许你读。
 
 想让用户程序看到这些计数，**唯一的方式是创建一个系统调用**，把内核的数据拷贝到用户空间来。
 
@@ -193,10 +193,7 @@ module_exit(efn);
 
 ### 4.2 为什么选 548 这个编号？
 
-系统调用号 0~1023 中，前 511 个大多已经被 Linux 标准库占用了。我们选 548 是因为：
-- Linux 保留 512~1023 给本地系统调用（部分被占用）
-- 548 在高位区间，不和常见系统调用冲突
-- 实际使用前应该查一下 `syscall_64.tbl` 确认该编号空闲
+Linux 6.12.22 的 `syscall_64.tbl` 明确说明：512~547 是历史 x32 专用区间，548 及以上可用于非 x32 调用。我们选 548 是因为它是该版本第一个可用的非 x32 高位编号。其他内核版本仍必须重新检查调用表，不能假设 548 永远空闲。
 
 ---
 
@@ -208,7 +205,7 @@ module_exit(efn);
          │  syscall 指令（用户态 → 内核态）
          ↓
 【do_syscall_64()】
-  atomic_inc(&syscall_counts[2]);  ← read 调用号是 0，open 是 2
+  atomic64_inc(&syscall_counts[2]);  ← read 调用号是 0，open 是 2
          │
          │  查找 sys_call_table[2]，调用 sys_open()
          ↓
@@ -222,13 +219,13 @@ module_exit(efn);
 
 【fys_module 内核模块的定时器每 3 秒触发一次】
          │
-         │  atomic_read(&syscall_counts[i]) 读取所有计数
+         │  atomic64_read(&syscall_counts[i]) 读取所有计数
          │  计算 (当前值 - 上次值) / 3 = 每秒速率
          │
          ↓
 【cat /proc/syscall_activity】
          │
-         │  copy_to_user() 把 Top 10 数据拷贝到用户空间
+         │  simple_read_from_buffer() 把 Top 10 数据拷贝到用户空间
          ↓
 【终端显示排行榜】
 ```
@@ -239,14 +236,15 @@ module_exit(efn);
 
 | 技术 | 用途 | 在本项目中哪里用到 |
 |------|------|------------------|
-| **atomic_t** | 原子变量，多核并行时计数不会出错 | `syscall_counts[i]` 的类型 |
-| **atomic_inc()** | 原子递增，单 CPU 指令完成 + LOCK 总线 | `do_syscall_64()` 计数 |
-| **atomic_read()** | 安全读取原子变量 | 模块采样时读取计数 |
+| **atomic64_t** | 64 位原子变量，多核并行时计数不会丢失 | `syscall_counts[i]` 的类型 |
+| **atomic64_inc()** | 64 位原子递增 | `do_syscall_64()` 计数 |
+| **atomic64_read()** | 读取 64 位原子变量 | 模块采样时读取计数 |
 | **SYSCALL_DEFINE2** | 定义一个两个参数的系统调用 | `get_syscall_stats` 实现 |
-| **EXPORT_SYMBOL** | 导出内核符号给模块使用 | `syscall_counts` 导出 |
+| **EXPORT_SYMBOL_GPL** | 只向 GPL 模块导出内核符号 | `syscall_counts` 导出 |
 | **proc_create()** | 创建 /proc 虚拟文件 | 模块的 /proc/syscall_activity |
 | **timer_setup()** | 初始化内核定时器 | 模块的 3 秒采样定时器 |
-| **copy_to_user()** | 安全地将内核数据拷贝到用户空间 | 系统调用和 /proc 读函数 |
+| **copy_to_user()** | 安全地将内核数据拷贝到用户空间 | 自定义系统调用 |
+| **simple_read_from_buffer()** | 按读取长度和偏移复制内核缓冲区 | `/proc` 读函数 |
 | **kmalloc()** | 内核堆内存分配（替代栈上分配大数组） | /proc 读函数的缓冲区分配 |
 
 ---

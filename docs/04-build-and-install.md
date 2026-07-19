@@ -51,16 +51,17 @@ sudo apt install -y \
 ### 1.3 下载内核源码
 
 ```bash
-cd /usr/src/
-sudo wget https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.12.22.tar.xz
-sudo tar xf linux-6.12.22.tar.xz
+mkdir -p ~/src
+cd ~/src
+wget https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.12.22.tar.xz
+tar xf linux-6.12.22.tar.xz
 cd linux-6.12.22/
 ```
 
 如果没有 `wget`，可以用 `curl`：
 
 ```bash
-sudo curl -O https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.12.22.tar.xz
+curl -O https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.12.22.tar.xz
 ```
 
 ### 1.4 清理（如果是第二次编译）
@@ -68,19 +69,29 @@ sudo curl -O https://mirrors.edge.kernel.org/pub/linux/kernel/v6.x/linux-6.12.22
 如果是第二次编译同一个内核版本，先清理上一次构建的产物：
 
 ```bash
-sudo make clean       # 清除目标文件（保留 .config）
-sudo make mrproper    # 完全清除（包括 .config）
+make clean       # 清除目标文件（保留 .config）
+make mrproper    # 完全清除（包括 .config）
 ```
 
 ---
 
 ## 二、应用内核修改
 
+优先使用已经针对 Linux 6.12.22 校验的完整补丁：
+
+```bash
+cd ~/src/linux-6.12.22
+git apply --check /path/to/syscall-monitor/kernel_modifications/linux-6.12.22-syscall-stats.patch
+git apply /path/to/syscall-monitor/kernel_modifications/linux-6.12.22-syscall-stats.patch
+```
+
+只有 `--check` 成功后才正式应用。下面的分步说明用于理解补丁内容，不需要在应用完整补丁后重复执行。
+
 ### 2.1 复制头文件
 
 ```bash
-sudo cp syscall-monitor/kernel_modifications/syscall_stats.h \
-      /usr/src/linux-6.12.22/include/linux/
+cp /path/to/syscall-monitor/kernel_modifications/syscall_stats.h \
+   ~/src/linux-6.12.22/include/linux/
 ```
 
 **原理**：`include/linux/` 是内核头文件的搜索路径。放进去之后，`#include <linux/syscall_stats.h>` 就能找到它。
@@ -89,7 +100,7 @@ sudo cp syscall-monitor/kernel_modifications/syscall_stats.h \
 
 ```bash
 # 先查看原文件的末尾，确认格式
-tail -5 /usr/src/linux-6.12.22/arch/x86/entry/syscalls/syscall_64.tbl
+tail -50 ~/src/linux-6.12.22/arch/x86/entry/syscalls/syscall_64.tbl
 ```
 
 在文件**末尾**追加一行（注意用 Tab，不是空格）：
@@ -101,8 +112,8 @@ tail -5 /usr/src/linux-6.12.22/arch/x86/entry/syscalls/syscall_64.tbl
 可以用 `echo` 追加：
 
 ```bash
-echo -e "548\tcommon\tget_syscall_stats\tsys_get_syscall_stats" | \
-    sudo tee -a /usr/src/linux-6.12.22/arch/x86/entry/syscalls/syscall_64.tbl
+printf '548\tcommon\tget_syscall_stats\tsys_get_syscall_stats\n' >> \
+    ~/src/linux-6.12.22/arch/x86/entry/syscalls/syscall_64.tbl
 ```
 
 ### 2.3 修改 common.c
@@ -110,10 +121,10 @@ echo -e "548\tcommon\tget_syscall_stats\tsys_get_syscall_stats" | \
 用 `grep` 找到需要修改的位置：
 
 ```bash
-grep -n "likely.*NR_syscalls" /usr/src/linux-6.12.22/arch/x86/entry/common.c
+grep -n "instrumentation_begin" ~/src/linux-6.12.22/arch/x86/entry/common.c
 ```
 
-输出类似：`440:    if (likely(nr < NR_syscalls)) {`
+确认 `do_syscall_64()` 中存在 `instrumentation_begin()`。
 
 先添加 `#include`：
 
@@ -122,11 +133,11 @@ grep -n "likely.*NR_syscalls" /usr/src/linux-6.12.22/arch/x86/entry/common.c
 # 具体行号需要根据文件内容确定
 ```
 
-修改 `do_syscall_64()` 函数体，在 `if (likely(nr < NR_syscalls))` 之前插入计数代码：
+修改 `do_syscall_64()` 函数体，在 `instrumentation_begin()` 之后、实际调用分发之前插入计数代码：
 
 ```c
 if (nr >= 0 && nr < MAX_SYSCALL_COUNT)
-    atomic_inc(&syscall_counts[nr]);
+    atomic64_inc(&syscall_counts[nr]);
 ```
 
 ### 2.4 修改 sys.c
@@ -136,7 +147,7 @@ if (nr >= 0 && nr < MAX_SYSCALL_COUNT)
 **⚠️ 重要**：建议用 `nano` 或 `vim` 手动编辑，不要用脚本追加——需要确保代码插入到正确位置（函数体外）。
 
 ```bash
-sudo nano /usr/src/linux-6.12.22/kernel/sys.c
+nano ~/src/linux-6.12.22/kernel/sys.c
 ```
 
 在文件最后（`#endif` 之前）添加完整代码块。
@@ -154,13 +165,13 @@ sudo nano /usr/src/linux-6.12.22/kernel/sys.c
 从当前运行内核的配置开始，做最小化修改：
 
 ```bash
-sudo cp /boot/config-$(uname -r) .config
+cp /boot/config-$(uname -r) .config
 ```
 
 然后让构建系统根据新的内核版本更新配置（自动处理新增/删除的选项）：
 
 ```bash
-sudo make olddefconfig
+make olddefconfig
 ```
 
 ### 3.3 手动微调（可选）
@@ -168,7 +179,7 @@ sudo make olddefconfig
 如果想手动调整某些选项：
 
 ```bash
-sudo make menuconfig
+make menuconfig
 ```
 
 这会打开一个 NCurses 图形界面，可以浏览和修改内核配置项。一般不需要改，保持默认就好。
@@ -180,10 +191,10 @@ sudo make menuconfig
 ### 4.1 开始编译
 
 ```bash
-sudo make -j$(nproc)
+make -j4
 ```
 
-`-j$(nproc)` 表示使用所有 CPU 核心并行编译，能大大加速。`nproc` 命令输出 CPU 核心数。
+虚拟机中不要默认用满全部核心。先根据内存保守选择并行度，例如 8 GB 内存从 `-j4` 开始；若发生 OOM，再降低并行度。
 
 **编译时间**：第一次编译约 30~60 分钟，取决于 CPU 性能。后续增量编译会快很多。
 
@@ -206,9 +217,9 @@ sudo make -j$(nproc)
 | 错误信息 | 原因 | 解决 |
 |---------|------|------|
 | `fatal error: linux/syscall_stats.h: No such file` | 头文件没放对位置 | 重新复制到 `include/linux/` |
-| `implicit declaration of function atomic_inc` | 头文件没有 include | 检查 `#include` 是否在 common.c 开头 |
-| `unknown type name atomic_t` | 同上 | 同上 |
-| `make: *** No rule to make target` | 不在正确的目录 | `cd /usr/src/linux-6.12.22/` |
+| `implicit declaration of function atomic64_inc` | 头文件没有 include | 检查 `#include` 是否在 common.c 开头 |
+| `unknown type name atomic64_t` | 同上 | 同上 |
+| `make: *** No rule to make target` | 不在正确的目录 | `cd ~/src/linux-6.12.22/` |
 
 **如何排查**：
 1. 看报错信息，找第一行 "error:" 开头的行

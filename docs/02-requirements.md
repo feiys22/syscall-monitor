@@ -34,8 +34,8 @@
 **需求描述**：在 Linux 内核的 `do_syscall_64()` 函数中，对每个触发的系统调用做计数。
 
 **技术选型**：
-- 使用 `atomic_t` ( Atomic Operation（原子操作），专门用来解决多线程 / 多核 CPU 下的计数安全问题)类型的数组 `syscall_counts[MAX_SYSCALL_COUNT]`
-- 调用 `atomic_inc(&syscall_counts[nr])` 对调用号 `nr` 对应的计数器 +1
+- 使用 `atomic64_t` 类型的数组 `syscall_counts[MAX_SYSCALL_COUNT]`
+- 调用 `atomic64_inc(&syscall_counts[nr])` 对调用号 `nr` 对应的计数器 +1
 - `atomic` 操作保证在多核 CPU 并行执行时，计数不会出错（不会出现"两个 CPU 同时 +1，结果只加了 1"的情况）
 
 **预期效果**：
@@ -48,7 +48,7 @@
 
 **接口设计**：
 ```c
-int syscall(548, int *counts, int max_nr);
+long syscall(548, uint64_t *counts, int max_nr);
 /*
  * @counts：用户空间的整型数组，内核把计数结果写到这里
  * @max_nr：用户传入的数组长度（告诉内核最多写多少，防止越界）
@@ -57,7 +57,7 @@ int syscall(548, int *counts, int max_nr);
 ```
 
 **预期效果**：
-- 用户程序调用 `syscall(548, counts, 512)` 后，`counts` 数组里就包含了所有 512 个系统调用的计数值
+- 用户程序调用 `syscall(548, counts, 1024)` 后，`counts` 数组里包含编号 0~1023 的 64 位计数值
 
 #### F3：内核模块实时监控
 
@@ -73,7 +73,7 @@ sudo rmmod fys_module              # 卸载模块
 **预期效果**：
 ```
 Syscall Monitor fys_module
-Kernel 6.12.22fys
+Kernel 6.12.22feiyesheng
 Top 10 calls/sec:
 
  1. getpid [39] 52/s
@@ -106,7 +106,7 @@ Refresh: 3s
 │                                                         │
 │   用户程序 ──syscall(548)──→ do_syscall_64()           │
 │                                       │                 │
-│                                    atomic_inc()         │
+│                                   atomic64_inc()        │
 │                                       │                 │
 │                              syscall_counts[nr]++      │
 │                                       │                 │
@@ -125,7 +125,7 @@ Refresh: 3s
 计时器触发（每3秒）
          │
          ↓
-  从 syscall_counts[] 读取全部 512 个计数 → cv[] 缓冲区
+  从 syscall_counts[] 读取全部 1024 个计数 → cv[] 缓冲区
          │
          ↓
   cv[] - pv[]（上次值） = 增量
@@ -143,12 +143,12 @@ Refresh: 3s
   从 rt[] 取 Top 10（插入排序）
          │
          ↓
-  格式化输出 → copy_to_user → 终端
+  格式化输出 → simple_read_from_buffer → 终端
 ```
 
 ### 3.3 关键设计决策
 
-#### 为什么用 `atomic_t` 而不是普通 `int`？
+#### 为什么用 `atomic64_t` 而不是普通整数？
 
 假设有两个 CPU 核心同时执行到 `do_syscall_64()`，恰好都是对同一个系统调用号计数：
 
@@ -160,7 +160,7 @@ Refresh: 3s
   CPU B: 加 1，100+1=101，写回去     ← 写入（覆盖了 A 的结果！）
   结果：101，应该是 102 ❌
 
-atomic_t 的情况（正确）：
+atomic64_t 的情况（正确）：
   CPU A: LOCK INC [counts[nr]]     ← 原子递增，总线锁住
   CPU B: 等待（A 的操作完成）
   CPU B: LOCK INC [counts[nr]]
