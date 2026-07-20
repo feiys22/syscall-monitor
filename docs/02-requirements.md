@@ -70,10 +70,10 @@ cat /proc/syscall_activity         # 查看实时监控
 sudo rmmod fys_module              # 卸载模块
 ```
 
-**预期效果**：
+**预期效果**（模块运行时会调用 `utsname()->release` 读取当前内核版本，因此第二行会随构建时的 `LOCALVERSION` 变化）：
 ```
 Syscall Monitor fys_module
-Kernel 6.12.22feiyesheng
+Kernel <runtime-release>          ← 由 utsname()->release 读取
 Top 10 calls/sec:
 
  1. getpid [39] 52/s

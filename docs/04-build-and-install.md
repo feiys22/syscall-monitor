@@ -77,17 +77,27 @@ make mrproper    # 完全清除（包括 .config）
 
 ## 二、应用内核修改
 
-优先使用已经针对 Linux 6.12.22 校验的完整补丁：
+> **请在以下两条路径中二选一**：推荐路径（`git apply` 一键应用）和讲解路径（手工分步）互斥；不要同时执行。
+
+### 2.1 推荐路径：一键应用完整补丁
+
+本仓库的 `linux-6.12.22-syscall-stats.patch` 已经过 CI 对 Linux v6.12.22 的 `git apply --check` 校验，可直接使用：
 
 ```bash
 cd ~/src/linux-6.12.22
 git apply --check /path/to/syscall-monitor/kernel_modifications/linux-6.12.22-syscall-stats.patch
-git apply /path/to/syscall-monitor/kernel_modifications/linux-6.12.22-syscall-stats.patch
+git apply       /path/to/syscall-monitor/kernel_modifications/linux-6.12.22-syscall-stats.patch
 ```
 
-只有 `--check` 成功后才正式应用。下面的分步说明用于理解补丁内容，不需要在应用完整补丁后重复执行。
+只有 `--check` 成功后才正式应用。完整补丁会自动创建 `include/linux/syscall_stats.h`、修改 `arch/x86/entry/common.c` 与 `arch/x86/entry/syscalls/syscall_64.tbl`、并在 `kernel/sys.c` 的 `#endif /* CONFIG_COMPAT */` 之后追加计数器、导出和新系统调用。
 
-### 2.1 复制头文件
+应用完成后可以直接跳到 [第三节：配置内核](#三配置内核)。
+
+### 2.2 讲解路径：手工分步（仅用于理解补丁内容）
+
+> **以下 2.2.1–2.2.4 仅在你不想使用 `git apply`、而是手工分步重做修改时阅读；与 2.1 互斥。** 2.1 已应用完整补丁后不要重复执行下面任何命令。
+
+#### 2.2.1 复制头文件
 
 ```bash
 cp /path/to/syscall-monitor/kernel_modifications/syscall_stats.h \
@@ -96,7 +106,7 @@ cp /path/to/syscall-monitor/kernel_modifications/syscall_stats.h \
 
 **原理**：`include/linux/` 是内核头文件的搜索路径。放进去之后，`#include <linux/syscall_stats.h>` 就能找到它。
 
-### 2.2 修改 syscall_64.tbl
+#### 2.2.2 修改 syscall_64.tbl
 
 ```bash
 # 先查看原文件的末尾，确认格式
@@ -106,7 +116,7 @@ tail -50 ~/src/linux-6.12.22/arch/x86/entry/syscalls/syscall_64.tbl
 在文件**末尾**追加一行（注意用 Tab，不是空格）：
 
 ```
-548     common  get_syscall_stats      sys_get_syscall_stats
+548	common	get_syscall_stats	sys_get_syscall_stats
 ```
 
 可以用 `echo` 追加：
@@ -116,41 +126,59 @@ printf '548\tcommon\tget_syscall_stats\tsys_get_syscall_stats\n' >> \
     ~/src/linux-6.12.22/arch/x86/entry/syscalls/syscall_64.tbl
 ```
 
-### 2.3 修改 common.c
+#### 2.2.3 修改 common.c
 
 用 `grep` 找到需要修改的位置：
 
 ```bash
 grep -n "instrumentation_begin" ~/src/linux-6.12.22/arch/x86/entry/common.c
+grep -n "do_syscall_64"         ~/src/linux-6.12.22/arch/x86/entry/common.c
 ```
 
 确认 `do_syscall_64()` 中存在 `instrumentation_begin()`。
 
-先添加 `#include`：
+在 `<linux/init.h>` 之后追加 `#include`：
 
 ```bash
-# 在 arch/x86/entry/common.c 开头的 #include 区域找到合适位置添加
+# 在 arch/x86/entry/common.c 顶部 include 区域、<linux/init.h> 之后添加
 # 具体行号需要根据文件内容确定
 ```
 
-修改 `do_syscall_64()` 函数体，在 `instrumentation_begin()` 之后、实际调用分发之前插入计数代码：
+修改 `do_syscall_64()` 函数体，在 `instrumentation_begin()` 之后、`do_syscall_x64()`/`do_syscall_x32()` 分发之前插入计数代码：
 
 ```c
 if (nr >= 0 && nr < MAX_SYSCALL_COUNT)
     atomic64_inc(&syscall_counts[nr]);
 ```
 
-### 2.4 修改 sys.c
+#### 2.2.4 修改 sys.c
 
-同样方法找到位置并添加 `#include`，然后在文件末尾添加计数器和系统调用实现。
+在 `<linux/uaccess.h>` 之后、`<asm/io.h>` 之前按以下顺序追加两个 `#include`：
 
-**⚠️ 重要**：建议用 `nano` 或 `vim` 手动编辑，不要用脚本追加——需要确保代码插入到正确位置（函数体外）。
+```c
+#include <linux/slab.h>
+#include <linux/syscall_stats.h>
+```
+
+然后在 `kernel/sys.c` **最后一个 `#endif /* CONFIG_COMPAT */` 之后**追加（顺序必须为「定义 → 导出 → 实现」三块）：
+
+```c
+atomic64_t syscall_counts[MAX_SYSCALL_COUNT];
+EXPORT_SYMBOL_GPL(syscall_counts);
+
+SYSCALL_DEFINE2(get_syscall_stats, u64 __user *, counts, int, max_nr)
+{
+    u64 *snapshot;
+    int i, nr;
+    /* ... 见 docs/03 §5.3 完整实现 ... */
+}
+```
+
+> **⚠️ 重要**：建议用 `nano` 或 `vim` 手动编辑，不要用 `>>` 之类的脚本追加；位置必须落在 `#endif /* CONFIG_COMPAT */` **之后**、不是之前。
 
 ```bash
 nano ~/src/linux-6.12.22/kernel/sys.c
 ```
-
-在文件最后（`#endif` 之前）添加完整代码块。
 
 ---
 
@@ -236,7 +264,7 @@ make -j4
 sudo make modules_install
 ```
 
-这会把编译好的内核模块（`.ko` 文件）安装到 `/lib/modules/6.12.22feiyesheng/` 目录下。
+这会把编译好的内核模块（`.ko` 文件）安装到 `/lib/modules/$(uname -r)/` 目录下；目录名以构建时 `LOCALVERSION` 为准，可能包含你设置的 `LOCALVERSION` 后缀（例如 `6.12.22-fys`）。
 
 ### 5.2 安装内核镜像
 
@@ -277,7 +305,8 @@ sudo reboot
 
 ```bash
 uname -r
-# 应该输出：6.12.22feiyesheng（带我们的自定义后缀）
+# 应输出形如 6.12.22-<localversion> 的字符串，包含本项目目标基线
+# 6.12.22 与你的 LOCALVERSION 后缀；以构建配置为准。
 ```
 
 ### 6.3 验证系统调用注册

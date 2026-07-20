@@ -21,24 +21,26 @@
  *   内核处理函数名：内核里实现这个调用的函数名（带 sys_ 前缀）
  *
  * 【为什么选 548】
- *   Linux 6.12 里实际用到的最大调用号约 460+，548 是一个
- *   足够靠后、不会和现有调用冲突的编号。
- *   选 548 没有特殊原因，只要在合法范围内且不重复即可。
+ *   Linux 6.12 的 syscall_64.tbl 明确写到：
+ *     547  x32  pwritev2  compat_sys_pwritev64v2
+ *     # This is the end of the legacy x32 range.  Numbers 548 and above are
+ *     # not special and are not to be used for x32-specific syscalls.
+ *   也就是说 512~547 是历史 x32 专用区间，548 及以上不再为 x32 保留。
+ *   选 548 是该版本第一个可用的非 x32 高位编号；其他内核版本仍必须
+ *   重新检查 syscall_64.tbl。
  *
  * 【添加方法】
  *   在文件末尾（最后一个已有编号的行之后）追加一行：
  *   （注意：数字之间用 Tab 键分隔，不能用空格）
  *
  * ==========================================================
- * 以下是需要添加到文件末尾的内容
+ * 以下是需要添加到文件末尾的内容（基于 linux-6.12.22 真实上下文）
  * ==========================================================
  *
- 548  common  get_syscall_stats  sys_get_syscall_stats
- *
- * ==========================================================
- * 添加完成后，该行之前的最后一行通常是这样的：
- * ==========================================================
- 547  common  sys_rseq             sys_rseq
+ *    547  x32    pwritev2                compat_sys_pwritev64v2
+ *    # This is the end of the legacy x32 range.  Numbers 548 and above are
+ *    # not special and are not to be used for x32-specific syscalls.
+ *    548  common  get_syscall_stats      sys_get_syscall_stats
  *
  * 【验证】
  *   添加后重新编译内核，然后在用户程序里执行：

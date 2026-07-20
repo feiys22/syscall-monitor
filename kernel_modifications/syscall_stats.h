@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 /**
  * include/linux/syscall_stats.h
  * ==============================
@@ -9,7 +10,8 @@
  *
  * 【在项目中的位置】
  *   内核源码树：linux-6.12.22/include/linux/syscall_stats.h
- *   需要手动创建此文件，然后将其放入内核源码目录。
+ *   应用完整补丁（linux-6.12.22-syscall-stats.patch）后会自动创建；
+ *   本文件与补丁生成的头文件预处理指令完全等价，仅补入中文教学注释。
  *
  * 【为什么需要这个文件】
  *   Linux 内核是一个庞大的多人协作项目，数万个 .c 文件不可能
@@ -33,12 +35,13 @@
  *   正确答案应该是 N+2，但实际只增加了1次——这就是 "竞争条件"。
  *   atomic64_inc() 保证递增不会丢失，同时避免 32 位计数器在高频
  *   系统调用场景中过早回绕。
+ *
+ *   本类型由 <linux/atomic.h> 引入，无需额外的 <linux/types.h>。
  */
 
 #ifndef _LINUX_SYSCALL_STATS_H
 #define _LINUX_SYSCALL_STATS_H
 
-#include <linux/types.h>
 #include <linux/atomic.h>
 
 /**

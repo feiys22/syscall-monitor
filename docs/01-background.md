@@ -79,22 +79,30 @@
 
 在 Linux 内核里，`do_syscall_64()` 是 x86_64 架构所有系统调用的总入口。它在 `arch/x86/entry/common.c` 文件里。
 
-它的核心逻辑很简单：
+它在 Linux 6.12.22 中的真实签名和核心顺序（教学示意，省略了 trace/audit 等分支）大致是这样：
 
 ```c
-__visible noinstr void do_syscall_64(struct pt_regs *regs, int nr)
+/* 教学示意，对应 linux-6.12.22 do_syscall_64() 的真实形态 */
+__visible noinstr bool do_syscall_64(struct pt_regs *regs, int nr)
 {
-    /* 从寄存器里取出系统调用号（rax 寄存器） */
-    unsigned int unr = regs->ax;
+    instrumentation_begin();
 
-    /* 如果调用号在合法范围内 */
-    if (likely(unr < NR_syscalls)) {
-        /* 从系统调用表中找到对应的处理函数并调用 */
-        ops = *sys_call_table(regs, unr);
-        regs->ax = ops;  /* 把返回值放回 rax */
+    /* 本项目新增：原子计数（详见 docs/03） */
+    if (nr >= 0 && nr < MAX_SYSCALL_COUNT)
+        atomic64_inc(&syscall_counts[nr]);
+
+    if (!do_syscall_x64(regs, nr) &&
+        !do_syscall_x32(regs, nr) && nr != -1) {
+        /* 无效的调用号，仍要走一遍系统调用出口 */
+        regs->ax = __x64_sys_ni_syscall(regs);
     }
+
+    instrumentation_end();
+    return true;
 }
 ```
+
+> 6.12.22 已经不再使用 `unr = regs->ax; if (likely(unr < NR_syscalls)) ops = *sys_call_table(regs, unr);` 这种写法；分发是通过 `do_syscall_x64()` / `do_syscall_x32()` 完成的。`syscall_enter_from_user_mode()` 在 entry 路径中由 `entry_64.S` 调用，不在 `do_syscall_64()` 的函数体里。
 
 所有的 syscall 都经过这里——所以在这里加一行计数代码，就能统计**所有**系统调用。
 
@@ -193,7 +201,14 @@ module_exit(efn);
 
 ### 4.2 为什么选 548 这个编号？
 
-Linux 6.12.22 的 `syscall_64.tbl` 明确说明：512~547 是历史 x32 专用区间，548 及以上可用于非 x32 调用。我们选 548 是因为它是该版本第一个可用的非 x32 高位编号。其他内核版本仍必须重新检查调用表，不能假设 548 永远空闲。
+Linux 6.12.22 的 `syscall_64.tbl` 末尾明确写着：
+
+```
+# This is the end of the legacy x32 range.  Numbers 548 and above are
+# not special and are not to be used for x32-specific syscalls.
+```
+
+也就是说 547 是该版本 x32 区间的最后一个编号，548 及以上不再为 x32 保留。本项目选 548 是因为它是该版本第一个可用的非 x32 高位编号。其他内核版本仍必须重新检查调用表，不能假设 548 永远空闲。
 
 ---
 

@@ -6,7 +6,7 @@
 
 ## 一、修改概览
 
-我们需要在内核源码里做 **4 处修改**，涉及 **3 个文件**：
+我们需要在内核源码里做 **4 处修改**，涉及 **4 个文件**：
 
 ```
 linux-6.12.22/
@@ -15,9 +15,14 @@ linux-6.12.22/
 ├── arch/x86/entry/common.c        ← 【修改1】include 引用
 │                                   ← 【修改2】do_syscall_64() 加计数
 │
-└── kernel/sys.c                    ← 【修改3】include 引用
-                                    ← 【修改4】计数器定义 + 新系统调用实现 + 导出符号
+├── arch/x86/entry/syscalls/syscall_64.tbl
+│                                   ← 【修改3】追加 548 表项
+│
+└── kernel/sys.c                    ← 【修改4】include 引用
+                                    ← 【修改5】计数器定义 + 导出符号 + 新系统调用实现
 ```
+
+> 修改 4 和 5 都集中在 `kernel/sys.c`；按 hunk 顺序实际是「在 `<linux/uaccess.h>` 之后追加两个 include」+「在 `#endif /* CONFIG_COMPAT */` 之后追加计数器/导出/实现三段」两处改动。
 
 ---
 
@@ -54,10 +59,11 @@ arch/x86/entry/common.c 的效果：
 ### 2.3 文件内容
 
 ```c
-/* include/linux/syscall_stats.h */
-
+/* include/linux/syscall_stats.h — 与 linux-6.12.22-syscall-stats.patch 等价 */
 #ifndef _LINUX_SYSCALL_STATS_H
 #define _LINUX_SYSCALL_STATS_H
+
+#include <linux/atomic.h>
 
 /*
  * MAX_SYSCALL_COUNT：系统调用号的最大范围
@@ -82,6 +88,8 @@ extern atomic64_t syscall_counts[MAX_SYSCALL_COUNT];
 
 #endif /* _LINUX_SYSCALL_STATS_H */
 ```
+
+> 完整补丁会在文件最顶部加一行 `/* SPDX-License-Identifier: GPL-2.0 */`；此处省略仅用于排版。
 
 ---
 
@@ -120,7 +128,14 @@ extern atomic64_t syscall_counts[MAX_SYSCALL_COUNT];
 
 ### 3.5 为什么选 548？
 
-Linux 6.12.22 的调用表说明 512~547 是历史 x32 专用区间，548 及以上可用于非 x32 调用，因此本项目选择 548。切换内核版本时必须重新检查该版本的 `syscall_64.tbl`。
+Linux 6.12.22 的 `syscall_64.tbl` 末尾明确写着：
+
+```
+# This is the end of the legacy x32 range.  Numbers 548 and above are
+# not special and are not to be used for x32-specific syscalls.
+```
+
+也就是说 547 是该版本 x32 区间的最后一个编号，548 起不再为 x32 保留；本项目因此选择 548。切换内核版本时必须重新检查该版本的 `syscall_64.tbl`。
 
 ---
 
@@ -159,16 +174,19 @@ if (nr >= 0 && nr < MAX_SYSCALL_COUNT)
 ### 4.4 为什么必须在这两个位置之间？
 
 ```
-do_syscall_64() 的关键顺序：
+do_syscall_64() 的关键顺序（基于 Linux 6.12.22）：
 
-  1. nr = syscall_enter_from_user_mode(regs, nr)
-  2. instrumentation_begin()
-  3. [这里计数]                         ← ✅ 普通 atomic64 API 可用
-  4. do_syscall_x64()/do_syscall_x32()  ← 分发
-  5. instrumentation_end()
+  1. instrumentation_begin()
+  2. [这里计数]                         ← ✅ 普通 atomic64 API 可用
+  3. do_syscall_x64()/do_syscall_x32()  ← 分发
+  4. instrumentation_end()
 
   ⚠️ do_syscall_64() 标记为 noinstr，普通 atomic64 API 不应放到
      instrumentation_begin() 之前。
+
+  6.12.22 真正的入口在 entry_64.S，nr 在调用 do_syscall_64() 之前
+  已经被 syscall_enter_from_user_mode() 规范化；do_syscall_64()
+  本身不再做这一步。
 ```
 
 ### 4.5 为什么用 atomic64_inc()？
@@ -194,16 +212,7 @@ do_syscall_64() 的关键顺序：
   结果正确 ✓
 ```
 
-### 4.6 为什么用 likely() 包装？
-
-`likely()` 和 `unlikely()` 是 Linux 内核的分支预测提示宏：
-
-```c
-if (likely(unr < NR_syscalls))
-    // 告诉 CPU："这个分支大概率会成立"
-```
-
-实际上 `likely()` 就是 `__builtin_expect(..., 1)`，让编译器生成更优化的机器码。在系统调用场景下，调用号合法是大概率事件，所以用 `likely()` 提示 CPU 优化分支预测。
+> 6.12.22 实际代码中没有用 `likely()` 包装 `nr < NR_syscalls`；计数条件直接写成 `if (nr >= 0 && nr < MAX_SYSCALL_COUNT)`，由编译器自行优化分支预测。
 
 ---
 
@@ -221,31 +230,34 @@ if (likely(unr < NR_syscalls))
 
 ### 5.2 修改点一：添加头文件引用
 
-在 `kernel/sys.c` 开头的 `#include` 区域添加：
+在 `kernel/sys.c` 文件中 `<linux/uaccess.h>` 一行之后、`<asm/io.h>` 之前，按以下顺序追加两行（顺序与最终补丁保持一致）：
 
 ```c
-#include <linux/syscall_stats.h>
 #include <linux/slab.h>
+#include <linux/syscall_stats.h>
 ```
+
+> 不要把这两行放在文件顶部 include 区域；`uaccess.h` 之后的定位才能与补丁的 hunk 锚点一致，避免 `git apply` 报告 offset 错位。
 
 ### 5.3 修改点二：文件末尾添加计数器和实现
 
-在文件**最后一行代码之后**添加：
+在 `kernel/sys.c` **最后一个 `#endif /* CONFIG_COMPAT */` 之后**追加（顺序必须保持：定义 → 导出 → 实现）：
 
 ```c
 atomic64_t syscall_counts[MAX_SYSCALL_COUNT];
+EXPORT_SYMBOL_GPL(syscall_counts);
 
 SYSCALL_DEFINE2(get_syscall_stats, u64 __user *, counts, int, max_nr)
 {
-    int i, nr;
     u64 *snapshot;
+    int i, nr;
 
     if (!counts)
         return -EFAULT;
     if (max_nr <= 0)
         return -EINVAL;
 
-    nr = (max_nr < MAX_SYSCALL_COUNT) ? max_nr : MAX_SYSCALL_COUNT;
+    nr = min(max_nr, MAX_SYSCALL_COUNT);
 
     snapshot = kmalloc_array(nr, sizeof(*snapshot), GFP_KERNEL);
     if (!snapshot)
@@ -262,28 +274,9 @@ SYSCALL_DEFINE2(get_syscall_stats, u64 __user *, counts, int, max_nr)
     kfree(snapshot);
     return nr;
 }
-
-/*
- * EXPORT_SYMBOL — 导出符号给内核模块使用
- *
- * 默认情况下，内核符号只能被内核源码树中的代码访问。
- * 加了 EXPORT_SYMBOL 之后，加载到内核的模块（.ko 文件）
- * 就可以通过 extern 声明来访问这个变量。
- *
- * 为什么需要导出？
- *   fys_module 是一个独立编译的内核模块，不在内核源码树里。
- *   它需要读取 syscall_counts[]，但模块和内核本体是分开编译的，
- *   链接时模块不知道 syscall_counts 的地址在哪里。
- *   EXPORT_SYMBOL 把这个变量的地址注册到内核符号表，
- *   模块加载时，内核模块加载器（depmod）会更新模块依赖数据库，
- *   insmod 就能找到这个符号了。
- *
- * _GPL 后缀：只有声明了 MODULE_LICENSE("GPL") 的模块才能访问。
- *            如果模块用 MIT 或 BSD 许可证，加载时会报错：
- *            "Unknown symbol syscall_counts (err -2)"
- */
-EXPORT_SYMBOL_GPL(syscall_counts);
 ```
+
+> 计数器定义与 `EXPORT_SYMBOL_GPL(syscall_counts)` 必须紧挨在 `SYSCALL_DEFINE2(...)` 之前；最终补丁的 hunk 顺序如此，文档与之一致可以避免读者把它改写成「实现后再导出」这种仍然能编译但顺序不一致的形态。
 
 ### 5.4 为什么要用 copy_to_user 而不是直接赋值？
 
@@ -306,23 +299,27 @@ copy_to_user(counts, snapshot, bytes);  // ✓ 检查地址，不合法返回 -E
 ## 六、完整修改流程图
 
 ```
-修改前的 do_syscall_64()：
+修改前的 do_syscall_64()（教学示意，对应 Linux 6.12.22 之前的旧式骨架）：
 ───────────────────────────────────────────────────
-  nr = regs->ax;
+  unsigned int unr = regs->ax;
   if (likely(unr < NR_syscalls)) {
       ops = *sys_call_table(regs, unr);
-      ...
+      regs->ax = ops;
   }
 ───────────────────────────────────────────────────
 
-修改后的 do_syscall_64()：
+修改后的 do_syscall_64()（基于 Linux 6.12.22 真实形态，6.12.22 起
+do_syscall_64() 已经不再用 sys_call_table 形式直接分发）：
 ───────────────────────────────────────────────────
-  nr = syscall_enter_from_user_mode(regs, nr);
   instrumentation_begin();
   if (nr >= 0 && nr < MAX_SYSCALL_COUNT)        ← 【新增】
       atomic64_inc(&syscall_counts[nr]);         ← 【新增】
-  do_syscall_x64(regs, nr);                      ← 分发
+  if (!do_syscall_x64(regs, nr) &&
+      !do_syscall_x32(regs, nr) && nr != -1) {
+      regs->ax = __x64_sys_ni_syscall(regs);     ← 分发
+  }
   instrumentation_end();
+  return true;
 ───────────────────────────────────────────────────
 ```
 

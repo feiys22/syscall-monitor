@@ -20,10 +20,15 @@
 | **docs/05-kernel-module.md** | 内核模块开发：proc 接口、定时器、Top-N 排序 |
 | **docs/06-userspace-program.md** | 用户空间测试程序 |
 | **docs/07-faq.md** | 常见问题与调试方法 |
+| **.github/workflows/ci.yml** | GitHub Actions：对 Linux v6.12.22 运行 `git apply --check` 并编译用户态程序 |
 
 ---
 
 ## 项目成果一览
+
+> **补丁来源说明**：`kernel_modifications/linux-6.12.22-syscall-stats.patch` 是本项目唯一可直接应用的完整补丁，已通过 `.github/workflows/ci.yml` 对 Linux v6.12.22 的 `git apply --check` 校验；它也是文档与教学片段的事实来源。
+>
+> `syscall_stats.h`、`common.c.patch`、`sys.c.patch`、`syscall_64.tbl.patch` 是为了方便分步讲解而保留下来的教学片段，其代码指令、插入锚点和顺序均与完整补丁保持一致，但**不要手工逐个应用**——请优先使用上面的 `git apply`。
 
 ```
 syscall-monitor/
@@ -46,9 +51,12 @@ syscall-monitor/
 ├── userspace_program/           ← 用户空间程序
 │   └── test_stats.c
 │
-└── kernel_module/               ← 内核模块
-    ├── fys_module.c
-    └── Makefile
+├── kernel_module/               ← 内核模块
+│   ├── fys_module.c
+│   └── Makefile
+│
+└── .github/workflows/           ← CI
+    └── ci.yml
 ```
 
 ---

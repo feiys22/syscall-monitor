@@ -127,7 +127,7 @@ insmod: ERROR: could not insert module fys_module.ko: Unknown symbol in module
 
 **解决**：
 1. 确认自定义内核已编译安装并重启
-2. `uname -r` 确认显示的是 `6.12.22feiyesheng`
+2. `uname -r` 确认显示的是应用了本补丁的 6.12.22 内核（具体后缀以 `LOCALVERSION` 为准，例如 `6.12.22-fys`）
 3. `sudo cat /proc/kallsyms | grep syscall_counts` 确认符号存在
 
 ---
@@ -171,7 +171,7 @@ sudo insmod fys_module.ko
 **排查步骤**：
 ```bash
 # 1. 确认内核版本
-uname -r  # 应该是 6.12.22feiyesheng
+uname -r  # 应该是应用了本补丁的 6.12.22 内核（例如 6.12.22-fys）
 
 # 2. 确认 syscall_counts 符号存在
 sudo cat /proc/kallsyms | grep syscall_counts

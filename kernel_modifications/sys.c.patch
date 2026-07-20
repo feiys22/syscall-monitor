@@ -12,21 +12,25 @@
  *
  * 【需要做的两处修改】
  * ==========================================================
- * 修改 1：在文件开头添加 #include 引用
+ * 修改 1：在 <linux/uaccess.h> 之后追加 #include
  * ==========================================================
- * 找到 sys.c 开头所有的 #include，在最后添加一行：
+ * 找到 <linux/uaccess.h> 这一行（大约在文件第 73 行附近），
+ * 在它之后、<asm/io.h> 之前依次追加两行：
  */
-#include <linux/syscall_stats.h>
 #include <linux/slab.h>
+#include <linux/syscall_stats.h>
 
 /*
  * ==========================================================
- * 修改 2：在文件末尾（最后一行代码之后）添加计数器和实现
+ * 修改 2：在文件末尾（#endif /* CONFIG_COMPAT */ 之后）追加
  * ==========================================================
- */
-
-/*
- * syscall_counts — 系统调用计数器数组
+ * 补丁实际把以下三块依次追加到 kernel/sys.c 文件的最后一
+ * 行代码之后，紧跟在 "#endif /* CONFIG_COMPAT */" 之后：
+ *   ① atomic64_t syscall_counts[MAX_SYSCALL_COUNT];   计数器定义
+ *   ② EXPORT_SYMBOL_GPL(syscall_counts);              GPL 符号导出
+ *   ③ SYSCALL_DEFINE2(get_syscall_stats, …)           新系统调用实现
+ *
+ * atomic64_t syscall_counts — 系统调用计数器数组
  *
  * 这个静态存储期数组位于 BSS 段，内核启动时自动清零。
  *
@@ -34,6 +38,20 @@
  * common.c 里的 extern 声明指向这里。
  */
 atomic64_t syscall_counts[MAX_SYSCALL_COUNT];
+
+/*
+ * EXPORT_SYMBOL_GPL — 让 GPL 内核模块可以访问 syscall_counts
+ *
+ * 这个宏的作用是：把 syscall_counts 注册到内核符号表里，
+ * 允许后续加载的内核模块通过 extern 声明找到这个变量。
+ *
+ * 没有这行，模块加载时会报错：
+ *   "Unknown symbol syscall_counts (err -2)"
+ *
+ * _GPL 后缀表示这个导出遵循 GPL 许可证。
+ * 使用 MODULE_LICENSE("GPL") 的模块才能访问。
+ */
+EXPORT_SYMBOL_GPL(syscall_counts);
 
 /*
  * get_syscall_stats — 系统调用实现的函数体
@@ -56,8 +74,8 @@ atomic64_t syscall_counts[MAX_SYSCALL_COUNT];
  */
 SYSCALL_DEFINE2(get_syscall_stats, u64 __user *, counts, int, max_nr)
 {
-    int i, nr;
     u64 *snapshot;
+    int i, nr;
 
     if (!counts)
         return -EFAULT;
@@ -75,8 +93,7 @@ SYSCALL_DEFINE2(get_syscall_stats, u64 __user *, counts, int, max_nr)
      * 留下只有前半段被更新的结果。
      *
      * atomic64_read() 是原子读取，因为与此同时 do_syscall_64()
-     * 里的 atomic64_inc()
-     * 可能正在修改同一个数组的另一个元素。
+     * 里的 atomic64_inc() 可能正在修改同一个数组的另一个元素。
      * （同一个数组的不同元素可以并行，但同一元素不能）
      *
      * copy_to_user() 会验证目标用户地址；失败时返回 -EFAULT。
@@ -97,17 +114,3 @@ SYSCALL_DEFINE2(get_syscall_stats, u64 __user *, counts, int, max_nr)
 
     return nr;  /* 成功，返回实际写入了多少个计数 */
 }
-
-/*
- * EXPORT_SYMBOL_GPL — 让 GPL 内核模块可以访问 syscall_counts
- *
- * 这个宏的作用是：把 syscall_counts 注册到内核符号表里，
- * 允许后续加载的内核模块通过 extern 声明找到这个变量。
- *
- * 没有这行，模块加载时会报错：
- *   "Unknown symbol syscall_counts (err -2)"
- *
- * _GPL 后缀表示这个导出遵循 GPL 许可证。
- * 使用 MODULE_LICENSE("GPL") 的模块才能访问。
- */
-EXPORT_SYMBOL_GPL(syscall_counts);

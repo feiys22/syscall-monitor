@@ -10,19 +10,25 @@
  * 【文件位置】
  *   内核源码树：linux-6.12.22/arch/x86/entry/common.c
  *
- * 【工作流程】
- *   entry_SYSCALL_64()（汇编）
- *     → do_syscall_64()（这里是修改点）  ← 拦截计数在这里发生
- *       → 从 rax 取调用号
- *       → nr < NR_syscalls ? sys_call_table[nr]() : sys_ni_syscall()
- *       → 返回值写入 rax
+ * 【工作流程】（Linux 6.12.22 真实形态）
+ *   entry_SYSCALL_64()（汇编）将 nr 写入 rax 并切换到内核栈
+ *     → do_syscall_64(regs, nr)   ← 拦截计数在这里发生
+ *       → instrumentation_begin()
+ *       → 计数（本项目插入位置）    ← 必须在此处
+ *       → do_syscall_x64(regs, nr) / do_syscall_x32(regs, nr) 分发
+ *       → instrumentation_end()
  *     → sysret 返回用户态
+ *
+ *   nr 在 do_syscall_64 之外由 entry_64.S 路径规范化处理；
+ *   do_syscall_64() 函数体本身不直接调用
+ *   syscall_enter_from_user_mode()。下面给出的伪代码块以
+ *   "/* 教学示意 */" 标注，仅用于说明插入点。
  *
  * 【需要做的两处修改】
  * ==========================================================
  * 修改 1：在文件开头的 #include 区域添加头文件引用
  * ==========================================================
- * 找到 common.c 开头所有的 #include 行，在最后添加：
+ * 找到 common.c 开头所有的 #include 行，在 <linux/init.h> 之后追加：
  */
 #include <linux/syscall_stats.h>
 
@@ -33,34 +39,46 @@
  * ==========================================================
  * 修改 2：在 do_syscall_64() 函数里插入计数逻辑
  * ==========================================================
- * 找到 do_syscall_64() 函数，大致长这样：
+ * do_syscall_64() 在 Linux 6.12.22 中的真实签名是：
  *
- *   __visible noinstr void do_syscall_64(struct pt_regs *regs, int nr)
- *   {
- *       ...
- *       if (likely(unr < NR_syscalls)) {
- *           ops = *sys_call_table(regs, unr);
- *           ...
- *       }
- *       ...
- *   }
+ *   __visible noinstr bool do_syscall_64(struct pt_regs *regs, int nr)
  *
- * Linux 6.12.22 的 do_syscall_64() 是 noinstr 函数。应在
- * instrumentation_begin() 之后、实际分发之前插入：
+ * 函数体里和计数插入相关的关键位置是 instrumentation_begin();
+ * 在它之后、do_syscall_x64()/do_syscall_x32() 分发之前插入：
  */
 
 if (nr >= 0 && nr < MAX_SYSCALL_COUNT)
     atomic64_inc(&syscall_counts[nr]);
 
 /*
+ * 【教学示意：do_syscall_64() 真实上下文（基于 6.12.22）】
+ *
+ *   __visible noinstr bool do_syscall_64(struct pt_regs *regs, int nr)
+ *   {
+ *       ...
+ *       instrumentation_begin();
+ *
+ *       if (nr >= 0 && nr < MAX_SYSCALL_COUNT)        ← 本项目新增
+ *           atomic64_inc(&syscall_counts[nr]);         ← 本项目新增
+ *
+ *       if (!do_syscall_x64(regs, nr) &&
+ *           !do_syscall_x32(regs, nr) && nr != -1) {
+ *           regs->ax = __x64_sys_ni_syscall(regs);
+ *       }
+ *
+ *       instrumentation_end();
+ *       return true;
+ *   }
+ *
  * 【插入位置的选择理由】
  *
- *   必须在 nr 已经规范化处理之后——do_syscall_64 开头
- *   的 nr 参数可能经过了一些预处理
+ *   必须在 nr 已被调用者规范化之后——do_syscall_64 本身不
+ *   再调用 syscall_enter_from_user_mode()，该步骤在 entry 路径
+ *   中由 entry_64.S / syscall_enter_from_user_mode 完成。
  *
  *   必须在实际系统调用分发之前——计数器应该反映"被调用"，
  *   而不仅仅是"成功返回"。如果放到了分发之后，那些返回
- *   错误的调用（比如不存在的调用号）就不会被计数了
+ *   错误的调用（比如不存在的调用号）就不会被计数了。
  *
  *   必须在 instrumentation_begin 之后——do_syscall_64() 标记为
  *   noinstr，普通 atomic64 API 只能放在显式允许 instrumentation

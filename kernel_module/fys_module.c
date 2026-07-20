@@ -13,7 +13,7 @@
  *
  * 【输出示例】
  *   Syscall Monitor fys_module
- *   Kernel 6.12.22feiyesheng
+ *   Kernel <runtime-release>            ← 由 utsname()->release 读取
  *   Top 10 calls/sec:
  *
  *    1. getpid [39] 52/s
