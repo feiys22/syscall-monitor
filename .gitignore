@@ -11,6 +11,7 @@ Module.symvers
 # 用户程序编译产物
 test_stats
 a.out
+.claude
 
 # macOS
 .DS_Store
